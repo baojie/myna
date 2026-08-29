@@ -62,6 +62,7 @@ myna model      切换识别模型（如 `myna model medium`，也可托盘里�
 myna paste-key  设置粘贴键（终端用 ctrl+shift+v，见下）
 myna status     查看状态、当前模型、设备、粘贴键
 myna listen     常开监听：talk（对话模式）/ off（见下）
+myna mute       手动闭麦/开麦（播报程序可用它括住播放）
 myna history    查看识别历史（见下，批量纠错用）
 myna doctor     依赖自检
 myna daemon     前台运行守护进程（调试用）
@@ -99,8 +100,20 @@ myna listen         看当前在哪个模式
 无法与「回车这个词本身」区分，而误按回车在聊天框里会直接把半句话发出去，
 不可撤销。命令词表可在配置的 `[commands]` 里增删。
 
-> 唤醒词模式（`myna listen wake`）和机器播报时自动闭麦，设计已定但尚未实现，
-> 见 [ref/spec/listen-modes.md](ref/spec/listen-modes.md)。
+机器在放声音时会自动闭麦（否则扬声器放出来的话会被麦克风收回去，当成你说的
+重新识别一遍）。判据是系统里有没有正在出声的播放流，放完再等 0.4 秒才开麦——
+尾音和混响还拖在后面。放音乐、看视频也会触发；只想让播报触发就在配置的
+`[listen.gate] only_apps` 里点名。
+
+播报程序也可以自己把播放括起来，这比从系统侧猜谁在出声准得多：
+
+```bash
+myna mute on    # 开始播报
+myna mute off   # 播报结束
+```
+
+> 唤醒词模式（`myna listen wake`）设计已定但尚未实现，见
+> [ref/spec/listen-modes.md](ref/spec/listen-modes.md)。
 
 ## 顶栏图标
 
