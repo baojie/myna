@@ -296,6 +296,21 @@ def cmd_listen(args) -> int:
     return 1
 
 
+def cmd_listen_debug(args) -> int:
+    """对话模式调参诊断。不连 daemon，直接抓麦克风打 VAD 曲线。"""
+    from .listen_debug import run
+
+    # 两边都抓麦克风会打架，先提醒
+    try:
+        if request("status", timeout=2).get("mode") not in (None, "off"):
+            print("守护进程正在常开监听，会和这里抢麦克风。先执行：myna listen off",
+                  file=sys.stderr)
+            return 1
+    except DaemonUnavailable:
+        pass
+    return run(config_mod.load(args.config), seconds=args.seconds)
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         prog="myna", description="myna 八哥 —— Linux 桌面语音输入法")
@@ -313,6 +328,11 @@ def build_parser() -> argparse.ArgumentParser:
     lis.add_argument("mode", nargs="?", choices=["off", "wake", "talk"],
                      help="省略则显示当前模式")
     lis.set_defaults(func=cmd_listen)
+
+    ld = sub.add_parser("listen-debug",
+                        help="对话模式调参诊断：打印 VAD 分数曲线与切段决策")
+    ld.add_argument("-s", "--seconds", type=float, default=30.0, help="采集时长，默认 30 秒")
+    ld.set_defaults(func=cmd_listen_debug)
 
     st = sub.add_parser("status", help="查看状态")
     st.add_argument("--json", action="store_true")
