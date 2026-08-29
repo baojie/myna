@@ -61,11 +61,34 @@ myna cancel     放弃本次录音，不识别
 myna model      切换识别模型（如 `myna model medium`，也可托盘里点）
 myna paste-key  设置粘贴键（终端用 ctrl+shift+v，见下）
 myna status     查看状态、当前模型、设备、粘贴键
+myna listen     常开监听：talk（对话模式）/ off（见下）
 myna history    查看识别历史（见下，批量纠错用）
 myna doctor     依赖自检
 myna daemon     前台运行守护进程（调试用）
 myna uninstall  移除快捷键、服务和图标
 ```
+
+## 对话模式：让它一直听着
+
+除了按键说话，还可以让麦克风常开、按停顿自动切句上屏：
+
+```
+myna listen talk    一直听，说一句上屏一句
+myna listen off     停止（按键模式仍然可用）
+myna listen         看当前在哪个模式
+```
+
+常开的时候，**快捷键（Super+Z）改当熄火开关**——识别乱跳或说错话时，
+「让它立刻停下」比「再录一段」有用得多。
+
+切句靠 Silero VAD（2MB 的 ONNX 模型，跑在 CPU 上，第一次用会自动下载），
+不占 GPU。句中的短气口不会把话劈开，说完停顿约 0.6 秒就上屏；节奏不合手
+就调 `[listen]` 里的 `segment_silence_ms`，见 `config.example.toml`。
+
+麦克风常开默认是**关着**的，只有你显式打开才生效。识别仍然全程本地。
+
+> 唤醒词模式（`myna listen wake`）、说「回车」按回车、机器播报时自动闭麦，
+> 设计已定但尚未实现，见 [ref/spec/listen-modes.md](ref/spec/listen-modes.md)。
 
 ## 顶栏图标
 

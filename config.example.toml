@@ -33,6 +33,24 @@ restore_clipboard = true    # 粘贴后把你原来的剪贴板内容还回去
 [inject.paste_key_by_app]
 "org.gnome.Console" = "ctrl+shift+v"
 
+[listen]
+# 麦克风常开的两种模式。**默认关着**——「一直在听」必须是你显式打开的事。
+#   off  只用快捷键（默认）
+#   talk 对话模式：一直听，按语音停顿一句一句切开、识别、上屏
+#   wake 唤醒词模式（尚未实现，见 ref/spec/listen-modes.md 的 M4）
+# 随时可切：myna listen talk / myna listen off；常开模式下按快捷键 = 立刻熄火。
+mode = "off"
+
+# ---- 切段参数：对话模式的手感全在这几个数上 ----
+vad_threshold = 0.5        # Silero VAD 判为语音的分数线，噪音环境可调高
+speech_start_ms = 200      # 连续这么久是语音才算开始说话，滤掉咳嗽和键盘声
+segment_silence_ms = 600   # 静音这么久算一句说完 → 切段送识别。调小切得碎、上屏快
+min_segment_ms = 400       # 有效语音短于此判为误触，静默丢弃
+max_segment_sec = 20       # 一直不停顿也强制切，免得延迟无上限
+pre_pad_ms = 400           # 段首回补的音频。太小会稳定吃掉每句话的第一个字；
+                           # 实际回补窗口不会超过 segment_silence_ms，免得把上一句
+                           # 的尾音又转一遍
+
 [models]
 # 模型权重放在哪一层目录（里面直接是 models--<org>--<repo>/）。
 # 留空 = 跟随 HuggingFace 默认，即 HF_HUB_CACHE / HF_HOME / ~/.cache/huggingface/hub。
