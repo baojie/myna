@@ -117,7 +117,8 @@ def cmd_status(args) -> int:
     label = {"model": "模型", "device": "设备", "compute_type": "计算类型",
              "state": "状态", "degraded": "已降级", "elapsed": "已录制(秒)",
              "last_text": "上次结果", "socket": "socket",
-             "mode": "常开模式", "queue_depth": "待转写段数"}
+             "mode": "常开模式", "queue_depth": "待转写段数",
+             "muted": "闭麦中"}
     for k, v in resp.items():
         if k == "ok" or v in (None, ""):
             continue
@@ -311,6 +312,23 @@ def cmd_listen_debug(args) -> int:
     return run(config_mod.load(args.config), seconds=args.seconds)
 
 
+def cmd_mute(args) -> int:
+    """手动闭麦/开麦。播报程序可以把播放括在 mute on / mute off 之间。"""
+    try:
+        if args.state is None:
+            print("闭麦中" if request("status").get("muted") else "在听")
+            return 0
+        resp = request("mute", payload={"on": args.state == "on"})
+    except DaemonUnavailable as e:
+        print(f"{e}。{HINT}", file=sys.stderr)
+        return 1
+    if resp.get("ok"):
+        print("已闭麦" if resp.get("manual") else "已开麦")
+        return 0
+    print(resp.get("error", "失败"), file=sys.stderr)
+    return 1
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         prog="myna", description="myna 八哥 —— Linux 桌面语音输入法")
@@ -333,6 +351,11 @@ def build_parser() -> argparse.ArgumentParser:
                         help="对话模式调参诊断：打印 VAD 分数曲线与切段决策")
     ld.add_argument("-s", "--seconds", type=float, default=30.0, help="采集时长，默认 30 秒")
     ld.set_defaults(func=cmd_listen_debug)
+
+    mu = sub.add_parser("mute", help="手动闭麦/开麦（播报程序可用它括住播放）")
+    mu.add_argument("state", nargs="?", choices=["on", "off"],
+                    help="省略则显示当前是否闭麦")
+    mu.set_defaults(func=cmd_mute)
 
     st = sub.add_parser("status", help="查看状态")
     st.add_argument("--json", action="store_true")

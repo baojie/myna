@@ -43,6 +43,9 @@ class Daemon:
         self._last_text = ""
         self._switching = False  # 模型热切换进行中，防重入
         self.listener = None  # 常开模式（唤醒词/对话），延迟创建
+        # 手动静音。真值放在 daemon 而不是 Listener：关掉常开模式再打开，
+        # 用户不会指望自己刚设的静音被忘掉
+        self._manual_mute = False
         # 状态变化钩子，托盘图标用它刷新。回调在持锁时被调用，
         # 实现方必须立刻返回（托盘用 GLib.idle_add 转交主线程）。
         self.on_state_change: "Callable[[State], None] | None" = None
@@ -152,6 +155,8 @@ class Daemon:
                                      allow_download=req.get("allow_download", True))
         if cmd == "listen":
             return self.set_listen_mode(req.get("mode", ""))
+        if cmd == "mute":
+            return self.set_mute(bool(req.get("on", True)))
         if cmd == "models":
             return self.models_info()
         if cmd == "paste_key":
@@ -174,6 +179,7 @@ class Daemon:
             "switching": self._switching,
             "mode": self.listen_mode,
             "queue_depth": self.listener.queue_depth if self.listener else 0,
+            "muted": self.muted,
             "paste_key": self.cfg.inject.paste_key,
             "elapsed": round(self.recorder.elapsed, 1),
             "last_text": self._last_text,
@@ -231,6 +237,19 @@ class Daemon:
         return {"ok": True, "state": State.IDLE.value}
 
     @property
+    def muted(self) -> bool:
+        return self.listener.muted if self.listener is not None else self._manual_mute
+
+    def set_mute(self, on: bool) -> dict:
+        """手动闭麦/开麦。给肯配合的播报程序把播放括起来用——那比从系统侧猜
+        谁在出声准得多，所以它压过自动判断（两条是或关系）。"""
+        self._manual_mute = bool(on)
+        if self.listener is not None:
+            self.listener.set_manual_mute(self._manual_mute)
+        log.info("手动静音：%s", "开" if self._manual_mute else "关")
+        return {"ok": True, "muted": self.muted, "manual": self._manual_mute}
+
+    @property
     def listen_mode(self) -> str:
         return self.listener.mode.value if self.listener is not None else "off"
 
@@ -265,6 +284,7 @@ class Daemon:
             self.listener = Listener(
                 self.cfg, self.transcriber, self.deliver_text,
                 on_change=lambda m: self._set_state(self.state))
+            self.listener.set_manual_mute(self._manual_mute)
 
         try:
             self.listener.set_mode(mode)

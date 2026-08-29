@@ -63,6 +63,9 @@ class Listener:
     def __init__(self, cfg: Config, transcriber, deliver,
                  on_change=None, stream: AudioStream | None = None) -> None:
         self.cfg = cfg
+        # 手动静音的真值在 daemon 手里（关掉常开模式再打开也该记得），
+        # 这里只是把它带给每次新建的 Gate
+        self.manual_mute = False
         self.transcriber = transcriber
         self.deliver = deliver
         self.on_change = on_change
@@ -82,6 +85,8 @@ class Listener:
         # 就能把两者分开——峰值贴地是真没声音，峰值很高却没出段才是 bug
         self._quiet_since = 0.0
         self._quiet_peak = 0.0
+        self._gate = None
+        self._gated = False   # 闸门当前是否关着，用来只在翻转时做动作
 
     # ---------- 对外 ----------
 
@@ -92,6 +97,16 @@ class Listener:
     @property
     def queue_depth(self) -> int:
         return self._q.qsize()
+
+    @property
+    def muted(self) -> bool:
+        """闸门当前是否关着。没在常开模式时以手动开关为准。"""
+        return self._gate.closed if self._gate is not None else self.manual_mute
+
+    def set_manual_mute(self, on: bool) -> None:
+        self.manual_mute = bool(on)
+        if self._gate is not None:
+            self._gate.set_manual(on)
 
     def set_mode(self, mode: Mode) -> None:
         with self._lock:
@@ -126,8 +141,13 @@ class Listener:
     # ---------- 起停 ----------
 
     def _setup(self) -> None:
+        from . import gate as gate_mod
         from . import vad as vad_mod
 
+        self._gate = gate_mod.Gate(self.cfg.listen.gate)
+        self._gate.set_manual(self.manual_mute)
+        self._gate.start()
+        self._gated = False
         # 清掉上一轮可能残留的毒丸。故障路径会重复调用 _teardown，多出来的
         # None 会让这一轮新起的 worker 一上来就退出——症状是「开了对话模式
         # 但永远不出字」，而日志里一切正常
@@ -162,6 +182,9 @@ class Listener:
             w.join(timeout=30)
         self._seg = None
         self._vad = None
+        if self._gate is not None:
+            self._gate.stop()
+            self._gate = None
 
     def _on_fatal(self, msg: str) -> None:
         notify.error(msg)
@@ -182,6 +205,22 @@ class Listener:
         seg, vad = self._seg, self._vad
         if seg is None or vad is None or self.mode is not Mode.TALK:
             return
+
+        gate = self._gate
+        if gate is not None and gate.closed:
+            if not self._gated:
+                self._gated = True
+                # 不只是丢帧，还要把攒了一半的段扔掉并复位 VAD：被播报从中间
+                # 劈开的半句话当成完整句子上屏，比干脆丢掉它更糟
+                seg.reset()
+                vad.reset()
+                log.info("闸门关闭（%s），暂停识别", gate.reason)
+            return
+        if self._gated:
+            self._gated = False
+            seg.reset()
+            vad.reset()   # 闭麦期间没喂过帧，RNN 隐状态是停在闭麦那一刻的
+            log.info("闸门打开，恢复识别")
         try:
             score = vad.score(frame)
         except Exception:

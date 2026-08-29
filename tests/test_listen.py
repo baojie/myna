@@ -285,3 +285,81 @@ def test_emitting_a_segment_resets_the_quiet_window(listener):
     listener._quiet_peak = 0.9
     listener._note_quiet(0.9, emitted=True)
     assert listener._quiet_peak == 0.0
+
+
+# ---------- 回声闸门（M3） ----------
+
+
+class FakeGate:
+    def __init__(self):
+        self.closed = False
+        self.reason = "测试"
+        self.manual = False
+        self.started = False
+        self.stopped = False
+
+    def set_manual(self, on):
+        self.manual = on
+
+    def start(self):
+        self.started = True
+
+    def stop(self):
+        self.stopped = True
+
+
+def test_gate_closed_drops_frames_and_discards_the_half_segment(listener,
+                                                                monkeypatch):
+    """闸门关闭时不能只是丢帧：攒了一半的段必须扔掉。被播报从中间劈开的
+    半句话当成完整句子上屏，比干脆丢掉它更糟。"""
+    frame = b"\x01\x00" * 512
+    monkeypatch.setattr("myna.vad.load", lambda **kw: FakeVad([0.9] * 500))
+    monkeypatch.setattr("myna.gate.Gate", lambda cfg: FakeGate())
+    listener.set_mode(Mode.TALK)
+    for _ in range(40):                 # 说到一半
+        listener.fake_stream.push(frame)
+    assert listener._seg.speaking
+
+    listener._gate.closed = True        # 机器开始播报
+    listener.fake_stream.push(frame)
+    assert not listener._seg.speaking   # 半句被扔掉
+    assert listener._gated
+
+    listener._gate.closed = False       # 播报结束
+    listener.fake_stream.push(frame)
+    assert not listener._gated
+
+    listener.set_mode(Mode.OFF)
+    assert listener.delivered == []     # 那半句没有变成一段送去识别
+
+
+def test_gate_is_started_and_stopped_with_the_mode(listener, monkeypatch):
+    monkeypatch.setattr("myna.vad.load", lambda **kw: FakeVad([]))
+    gates = []
+    monkeypatch.setattr("myna.gate.Gate",
+                        lambda cfg: (gates.append(FakeGate()), gates[-1])[1])
+    listener.set_mode(Mode.TALK)
+    assert gates[0].started
+    listener.set_mode(Mode.OFF)
+    assert gates[0].stopped
+
+
+def test_manual_mute_survives_turning_listening_off_and_on(d, monkeypatch):
+    """手动静音的真值在 daemon 手里：关掉常开模式再打开，用户不会指望
+    自己刚设的静音被忘掉。"""
+    monkeypatch.setattr("myna.gate.Gate", lambda cfg: FakeGate())
+    assert d.set_mute(True)["manual"] is True
+    d.set_listen_mode("talk")
+    assert d.listener._gate.manual is True
+    d.set_listen_mode("off")
+    d.set_listen_mode("talk")
+    assert d.listener._gate.manual is True
+
+
+def test_mute_works_before_any_listening_started(d):
+    """还没开常开模式时也能设静音，状态查得到。"""
+    assert not d.muted
+    d.set_mute(True)
+    assert d.muted
+    d.set_mute(False)
+    assert not d.muted

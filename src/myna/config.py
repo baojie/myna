@@ -91,6 +91,25 @@ class ModelsConfig:
 
 
 @dataclass
+class GateConfig:
+    """回声闸门：机器在放声音时不识别。
+
+    myna 自己没有 TTS，播的人是外部程序，所以只能从系统侧看有没有正在出声的
+    播放流（`sink`），另留一条手动通道（`manual`）给肯配合的程序把播放括起来。
+    两条是**或**关系，任一要求闭麦就闭麦；手动那条最准，不依赖任何猜测。
+    """
+
+    enabled: bool = True
+    source: str = "both"        # sink（看播放流）| manual（只认手动）| both
+    # 播放流消失后再等这么久才开闸：扬声器尾音和房间混响还拖在后面，
+    # 立刻开闸等于把自己的回声当成用户说话
+    hangover_ms: float = 400
+    # 只认这几个程序的播放（对 application.name / 进程名做子串匹配）。
+    # 留空 = 任何播放流都闭麦，代价是放音乐、看视频时麦克风也哑着
+    only_apps: list[str] = field(default_factory=list)
+
+
+@dataclass
 class ListenConfig:
     """麦克风常开的两种模式。默认关着——「一直在听」必须是用户显式打开的。"""
 
@@ -119,6 +138,8 @@ class ListenConfig:
     max_segment_sec: float = 20    # 一直不停顿也强制切，免得延迟无上限
     pre_pad_ms: float = 600        # 段首回补的音频，防止吞掉第一个字（VAD 起判本身有延迟）
 
+    gate: GateConfig = field(default_factory=GateConfig)
+
 
 @dataclass
 class TrayConfig:
@@ -139,6 +160,13 @@ class Config:
     hotwords: dict[str, str] = field(default_factory=dict)
     # 命令词：说这个词就按那个键。值留空可删掉一个默认词，见 commands.py
     commands: dict[str, str] = field(default_factory=dict)
+
+
+def _listen(data: dict) -> "ListenConfig":
+    """[listen] 段。子表 [listen.gate] 要单独建，_build 只会把它当成一个 dict。"""
+    cfg = _build(ListenConfig, data)
+    cfg.gate = _build(GateConfig, data.get("gate", {}) or {})
+    return cfg
 
 
 def _build(cls, data: dict):
@@ -198,7 +226,7 @@ def load(path: Path | None = None) -> Config:
         inject=_build(InjectConfig, raw.get("inject", {})),
         postprocess=_build(PostprocessConfig, raw.get("postprocess", {})),
         tray=_build(TrayConfig, raw.get("tray", {})),
-        listen=_build(ListenConfig, raw.get("listen", {})),
+        listen=_listen(raw.get("listen", {})),
         history=_build(HistoryConfig, raw.get("history", {})),
         models=_build(ModelsConfig, raw.get("models", {})),
         hotwords={str(k): str(v) for k, v in raw.get("hotwords", {}).items()},
