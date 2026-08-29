@@ -104,15 +104,20 @@ class ListenConfig:
     silence_ms: float = 3000       # 听写模式静音这么久就收尾（唤醒词模式用）
 
     # ---- 切段参数，对话模式的手感全在这几个数上 ----
-    vad_threshold: float = 0.5     # Silero VAD 判为语音的分数线
-    speech_start_ms: float = 200   # 连续这么久是语音才算开始说话，滤掉咳嗽和键盘
+    # Silero 判为语音的分数线。定在 0.35 而不是官方常用的 0.5：这是一个明确的
+    # 取舍——阈值低了会多收进一些噪声，但轻声说的字、句尾拖下去的音也一并收
+    # 得住。错收噪声顶多多出几个废字，错过语音则是用户说的话永远没了
+    vad_threshold: float = 0.35
+    speech_start_ms: float = 128   # 连续这么久是语音才算开始说话，滤掉键盘声
     # 静音这么久算一句说完。实测本机说话时句中会出现 300ms 量级的气口，
     # 600ms 只有一倍余量，气口稍长就把一句话拦腰切断，故给到 900ms
     segment_silence_ms: float = 900
-    min_segment_ms: float = 250     # 有效语音短于此判为误触（但见 orphan_gap_ms）
-    orphan_gap_ms: float = 2000     # 距上段这么近的短片段算「续尾」，再短也留下
+    min_segment_ms: float = 150     # 有效语音短于此不单独成段（但绝不直接丢，见下）
+    # 短片段的处置窗口，一个数管两件事：距上一段这么近的短片段算「续尾」直接
+    # 留下；其余短片段先攒着，这么久之内有后续语音就并进去，等不到才丢
+    orphan_gap_ms: float = 3000
     max_segment_sec: float = 20    # 一直不停顿也强制切，免得延迟无上限
-    pre_pad_ms: float = 400        # 段首回补的音频，防止吞掉第一个字（VAD 起判本身有延迟）
+    pre_pad_ms: float = 600        # 段首回补的音频，防止吞掉第一个字（VAD 起判本身有延迟）
 
 
 @dataclass

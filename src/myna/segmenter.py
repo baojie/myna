@@ -25,21 +25,25 @@ log = logging.getLogger("myna")
 
 @dataclass
 class Params:
-    threshold: float = 0.5
-    speech_start_ms: float = 200
+    threshold: float = 0.35
+    speech_start_ms: float = 128
     segment_silence_ms: float = 900
-    min_segment_ms: float = 250
+    min_segment_ms: float = 150
     max_segment_sec: float = 20
-    pre_pad_ms: float = 400
+    pre_pad_ms: float = 600
     # 距上一段结束多久之内的短片段算「上一句的续尾」而不是噪声，一律留下。
     # 见下面 _emit 里的说明——这条规则是为了不静默吞掉用户说过的话
-    orphan_gap_ms: float = 2000
+    orphan_gap_ms: float = 3000
 
     @property
     def off_threshold(self) -> float:
-        """退出语音的门限比进入的低，即迟滞。Silero 官方建议低 0.15，
-        照抄——没有它，一句话中间的气口会被判成静音，切得稀碎。"""
-        return max(0.05, self.threshold - 0.15)
+        """退出语音的门限比进入的低，即迟滞——没有它，一句话中间的气口会被
+        判成静音，切得稀碎。
+
+        取进入门限的 0.6 倍而不是固定减 0.15：阈值本身已经降到 0.35，再减
+        0.15 只剩 0.20，贴着底噪走，一有空调声就永远退不出语音态。按比例缩放
+        在高低两档阈值下都成立。"""
+        return max(0.05, self.threshold * 0.6)
 
 
 @dataclass
@@ -55,6 +59,9 @@ class Segmenter:
         self.frame_ms = frame_ms
         # 距上一段结束多久。reset() 不清它——它要跨段存活，判断「续尾」全靠它
         self._since_emit = float("inf")
+        # 攒着的过短片段，等下一段来了接在它前面。同样要跨 reset() 存活
+        self._held: bytes = b""
+        self._held_age = 0.0
         # 前缓冲要装下 pre_pad **加上** speech_start_ms：判定「开始说话」本身就
         # 要花掉 speech_start_ms，那段音频已经在缓冲里了。只按 pre_pad 开缓冲，
         # 真正回补到的只有 pre_pad - speech_start_ms。实测就是这个差额稳定吃掉
@@ -100,6 +107,12 @@ class Segmenter:
     def feed(self, score: float, frame: bytes) -> Segment | None:
         p = self.p
         self._since_emit += self.frame_ms
+        if self._held:
+            self._held_age += self.frame_ms
+            if self._held_age > p.orphan_gap_ms:
+                # 等不到下文，那它确实只是一声响动。到这一步才真的丢
+                log.info("暂存片段过期丢弃（%.0fms 内没有后续语音）", p.orphan_gap_ms)
+                self._held = b""
         if not self._speaking:
             self._pre.append(frame)
             # 起判也要迟滞。实测 Silero 在一句话内部会掉到 0.46/0.48，若按
@@ -153,6 +166,14 @@ class Segmenter:
         ms = len(self._buf) * self.frame_ms
         voiced = self._voiced
         self.reset()
+        if self._held:
+            # 之前攒下的短片段接在前面。它若是噪声，多这 200ms 对识别没影响；
+            # 它若是被切碎的半个词，这样就接回来了
+            held_ms = len(self._held) / 2 / 16.0   # 采样数 → 毫秒（16kHz s16le）
+            pcm = self._held + pcm
+            ms += held_ms
+            voiced += held_ms   # 攒下的那截也是语音，别让它白算作静音
+            self._held = b""
         short = voiced < self.p.min_segment_ms
         # 紧跟在上一段后面的短片段，是「上一句被气口切开后的续尾」，不是噪声。
         # 一律留下——min_segment_ms 是用来挡咳嗽和关门声的，而咳嗽不会正好
@@ -162,10 +183,16 @@ class Segmenter:
         continuation = gap <= self.p.orphan_gap_ms
         self._since_emit = 0.0
         if short and not continuation:
-            # 丢弃要留痕。原先这里是完全静默的，于是日志里「丢了一段」和
-            # 「压根没听见」长得一模一样，漏字根本没法查
-            log.info("丢弃过短片段：有效语音 %.0fms < %.0fms（缓冲 %.0fms，%s）",
-                     voiced, self.p.min_segment_ms, ms, reason)
+            # 不再直接扔掉，而是**攒起来并进下一段**。判断「这 200ms 是噪声还是
+            # 一个短词」本来就不可靠，而两种误判的代价完全不对等：错留一段噪声，
+            # 识别出来多半是空的或一两个废字；错丢一段语音，用户说过的话就永远
+            # 没了，而且无声无息。所以宁可留。
+            # 攒着的片段若久久等不到下文（说明它确实只是一声响动），到期才丢，
+            # 见 feed 里的过期检查。
+            log.info("暂存过短片段，等着并进下一段：有效语音 %.0fms（缓冲 %.0fms，%s）",
+                     voiced, ms, reason)
+            self._held = pcm
+            self._held_age = 0.0
             return None
         if short:
             log.info("保留过短片段（距上段 %.0fms，判为续尾）：有效语音 %.0fms",

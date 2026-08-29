@@ -21,9 +21,10 @@ def feed(seg, score, ms):
 
 
 def make(**kw):
-    p = Params(speech_start_ms=100, segment_silence_ms=300,
-               min_segment_ms=200, max_segment_sec=2, pre_pad_ms=96, **kw)
-    return Segmenter(p, FRAME_MS)
+    defaults = dict(speech_start_ms=100, segment_silence_ms=300,
+                    min_segment_ms=200, max_segment_sec=2, pre_pad_ms=96)
+    defaults.update(kw)          # 让用例能覆盖任何一个默认值，而不只是追加
+    return Segmenter(Params(**defaults), FRAME_MS)
 
 
 def test_speech_then_silence_emits_one_segment():
@@ -157,3 +158,46 @@ def test_first_ever_blip_is_dropped():
     seg = make()
     feed(seg, 0.9, 128)
     assert feed(seg, 0.0, 400) == []
+
+
+def test_short_fragment_is_held_and_merged_into_the_next_segment():
+    """短片段不直接扔。判断「这 200ms 是噪声还是一个短词」本来就不可靠，而两种
+    误判代价不对等：错留噪声顶多多几个废字，错丢语音则是话永远没了。"""
+    seg = make(orphan_gap_ms=3000)
+    feed(seg, 0.9, 128)                 # 一小截，短于 min_segment_ms
+    assert feed(seg, 0.0, 400) == []    # 不出段
+    assert seg._held                    # 但攒着了
+    feed(seg, 0.9, 1000)                # 接着说
+    out = feed(seg, 0.0, 400)
+    assert len(out) == 1
+    assert not seg._held                # 已经并进去了
+    # 并进去的音频确实在段里：段长比单说这 1000ms 要长
+    assert out[0].duration > 1.0
+
+
+def test_held_fragment_expires_if_no_speech_follows():
+    """久久等不到下文，说明它确实只是一声响动，这时才真的丢。"""
+    seg = make(orphan_gap_ms=300)
+    feed(seg, 0.9, 128)
+    feed(seg, 0.0, 400)
+    assert seg._held
+    feed(seg, 0.0, 500)                 # 静静过了超过 orphan_gap_ms
+    assert not seg._held
+
+
+def test_held_fragment_counts_toward_min_length():
+    """攒下的那截也是语音，不能白算作静音——否则两个都不够长的半截凑到一起
+    仍然不够长，等于还是丢了。"""
+    seg = make(min_segment_ms=300, orphan_gap_ms=3000)
+    feed(seg, 0.9, 200)                 # 200ms，不够
+    feed(seg, 0.0, 400)
+    feed(seg, 0.9, 200)                 # 又 200ms，单看还是不够
+    out = feed(seg, 0.0, 400)
+    assert len(out) == 1                # 合起来够了，出段
+
+
+def test_off_threshold_scales_with_threshold():
+    """退出门限按比例缩放。阈值降到 0.35 后固定减 0.15 只剩 0.20，贴着底噪走，
+    一有空调声就永远退不出语音态。"""
+    assert Params(threshold=0.5).off_threshold == 0.3
+    assert abs(Params(threshold=0.35).off_threshold - 0.21) < 1e-9
