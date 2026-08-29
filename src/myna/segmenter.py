@@ -16,18 +16,24 @@
 
 from __future__ import annotations
 
+import logging
 from collections import deque
 from dataclasses import dataclass
+
+log = logging.getLogger("myna")
 
 
 @dataclass
 class Params:
     threshold: float = 0.5
     speech_start_ms: float = 200
-    segment_silence_ms: float = 600
-    min_segment_ms: float = 400
+    segment_silence_ms: float = 900
+    min_segment_ms: float = 250
     max_segment_sec: float = 20
     pre_pad_ms: float = 400
+    # 距上一段结束多久之内的短片段算「上一句的续尾」而不是噪声，一律留下。
+    # 见下面 _emit 里的说明——这条规则是为了不静默吞掉用户说过的话
+    orphan_gap_ms: float = 2000
 
     @property
     def off_threshold(self) -> float:
@@ -47,6 +53,8 @@ class Segmenter:
     def __init__(self, params: Params, frame_ms: float) -> None:
         self.p = params
         self.frame_ms = frame_ms
+        # 距上一段结束多久。reset() 不清它——它要跨段存活，判断「续尾」全靠它
+        self._since_emit = float("inf")
         # 前缓冲要装下 pre_pad **加上** speech_start_ms：判定「开始说话」本身就
         # 要花掉 speech_start_ms，那段音频已经在缓冲里了。只按 pre_pad 开缓冲，
         # 真正回补到的只有 pre_pad - speech_start_ms。实测就是这个差额稳定吃掉
@@ -91,6 +99,7 @@ class Segmenter:
 
     def feed(self, score: float, frame: bytes) -> Segment | None:
         p = self.p
+        self._since_emit += self.frame_ms
         if not self._speaking:
             self._pre.append(frame)
             # 起判也要迟滞。实测 Silero 在一句话内部会掉到 0.46/0.48，若按
@@ -144,6 +153,21 @@ class Segmenter:
         ms = len(self._buf) * self.frame_ms
         voiced = self._voiced
         self.reset()
-        if voiced < self.p.min_segment_ms:
-            return None  # 太短判为误触（咳嗽、关门声），静默丢弃
+        short = voiced < self.p.min_segment_ms
+        # 紧跟在上一段后面的短片段，是「上一句被气口切开后的续尾」，不是噪声。
+        # 一律留下——min_segment_ms 是用来挡咳嗽和关门声的，而咳嗽不会正好
+        # 发生在你刚说完一句话的两秒内。原先不分青红皂白地丢，用户的症状就是
+        # 「说的话有漏掉的」：半句被切走，后半截又太短被静默扔掉，两头不落地
+        gap = self._since_emit
+        continuation = gap <= self.p.orphan_gap_ms
+        self._since_emit = 0.0
+        if short and not continuation:
+            # 丢弃要留痕。原先这里是完全静默的，于是日志里「丢了一段」和
+            # 「压根没听见」长得一模一样，漏字根本没法查
+            log.info("丢弃过短片段：有效语音 %.0fms < %.0fms（缓冲 %.0fms，%s）",
+                     voiced, self.p.min_segment_ms, ms, reason)
+            return None
+        if short:
+            log.info("保留过短片段（距上段 %.0fms，判为续尾）：有效语音 %.0fms",
+                     gap, voiced)
         return Segment(pcm=pcm, duration=ms / 1000.0, reason=reason)

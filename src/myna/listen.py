@@ -115,7 +115,8 @@ class Listener:
                       segment_silence_ms=c.segment_silence_ms,
                       min_segment_ms=c.min_segment_ms,
                       max_segment_sec=c.max_segment_sec,
-                      pre_pad_ms=c.pre_pad_ms)
+                      pre_pad_ms=c.pre_pad_ms,
+                      orphan_gap_ms=c.orphan_gap_ms)
 
     # ---------- 起停 ----------
 

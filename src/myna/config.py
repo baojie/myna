@@ -105,8 +105,11 @@ class ListenConfig:
     # ---- 切段参数，对话模式的手感全在这几个数上 ----
     vad_threshold: float = 0.5     # Silero VAD 判为语音的分数线
     speech_start_ms: float = 200   # 连续这么久是语音才算开始说话，滤掉咳嗽和键盘
-    segment_silence_ms: float = 600  # 静音这么久算一句说完，切段送识别
-    min_segment_ms: float = 400    # 短于此的段丢弃（等价于按键模式的 min_seconds）
+    # 静音这么久算一句说完。实测本机说话时句中会出现 300ms 量级的气口，
+    # 600ms 只有一倍余量，气口稍长就把一句话拦腰切断，故给到 900ms
+    segment_silence_ms: float = 900
+    min_segment_ms: float = 250     # 有效语音短于此判为误触（但见 orphan_gap_ms）
+    orphan_gap_ms: float = 2000     # 距上段这么近的短片段算「续尾」，再短也留下
     max_segment_sec: float = 20    # 一直不停顿也强制切，免得延迟无上限
     pre_pad_ms: float = 400        # 段首回补的音频，防止吞掉第一个字（VAD 起判本身有延迟）
 

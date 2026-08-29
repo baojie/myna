@@ -129,3 +129,31 @@ def test_sustained_drop_does_restart_the_counter():
     seg.feed(0.9, FRAME)
     seg.feed(0.9, FRAME)
     assert not seg.speaking             # 计数已归零，还没攒够 100ms
+
+
+def test_short_tail_right_after_a_segment_is_kept():
+    """一句话被气口切成两截时，后半截往往很短。它不是噪声，是用户说过的话——
+    丢掉它就是「说的话有漏掉的」，而且丢得悄无声息。"""
+    seg = make(orphan_gap_ms=2000)
+    feed(seg, 0.9, 1000)
+    assert len(feed(seg, 0.0, 400)) == 1        # 前半截正常出段
+    feed(seg, 0.9, 128)                          # 后半截只有 128ms 有效语音
+    out = feed(seg, 0.0, 400)
+    assert len(out) == 1                         # 仍然留下
+
+
+def test_short_blip_long_after_a_segment_is_still_dropped():
+    """离上一段很远的短促声响还是噪声——咳嗽不会正好发生在你刚说完的两秒内。"""
+    seg = make(orphan_gap_ms=500)
+    feed(seg, 0.9, 1000)
+    feed(seg, 0.0, 400)
+    feed(seg, 0.0, 1000)                         # 静静过了一段时间
+    feed(seg, 0.9, 128)
+    assert feed(seg, 0.0, 400) == []
+
+
+def test_first_ever_blip_is_dropped():
+    """开机第一声咳嗽没有「上一段」可续，照常丢弃。"""
+    seg = make()
+    feed(seg, 0.9, 128)
+    assert feed(seg, 0.0, 400) == []
