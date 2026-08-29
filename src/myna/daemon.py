@@ -412,6 +412,20 @@ class Daemon:
         text = postprocess.process(raw, self.cfg)
         loaded = self.transcriber.loaded
 
+        # 命令词只在常开模式下生效。按键模式是「按下才录」，用户说什么就是想
+        # 打什么；常开模式没有那道人为闸门，才需要用词来控制。在按键模式下也
+        # 认命令词，等于让「回车」这两个字永远打不出来
+        action = None
+        if mode != "key":
+            from . import commands as commands_mod
+
+            action = commands_mod.parse(
+                text,
+                keys=commands_mod.merge_keys(self.cfg.commands),
+                stops=(tuple(self.cfg.listen.stop_words)
+                       or commands_mod.DEFAULT_STOPS))
+            text = action.text
+
         def _archive(injected: str) -> None:
             # raw 和 text 都要存：只有对照着看，才分得清一处错是模型听错的
             # 还是后处理（繁转简/热词）改坏的。
@@ -429,6 +443,12 @@ class Daemon:
                 log.debug("写历史失败", exc_info=True)
 
         if not text:
+            # 「回车」「停止听写」这类整段就是命令词的情况：没有文字要注入，
+            # 但绝不是空结果，动作还得照做
+            if action is not None and not action.empty:
+                self._run_action(action, raw=raw, wav=wav, duration=duration,
+                                 latency=latency, mode=mode, trigger=trigger)
+                return ""
             _archive("empty")  # 空结果也是样本：能看出 VAD 或阈值是不是太狠
             if mode == "key":
                 # 常开模式下这事经常发生（一声咳嗽切出一段），弹通知只会变噪音
@@ -447,7 +467,45 @@ class Daemon:
         else:
             notify.error(result.detail)
         log.info("注入：%s", result.detail)
+
+        # 文字已经落地，再执行按键/停止。顺序不能反：「……然后回车」若先按
+        # 回车，前面那句话就被留在了下一行
+        if action is not None and (action.key or action.stop):
+            self._apply_action(action)
         return text
+
+    def _run_action(self, action, *, raw: str, wav: Path | None,
+                    duration: float, latency: float, mode: str,
+                    trigger: str) -> None:
+        """整段就是命令词时走这条：没有文字要注入，只有动作。"""
+        try:
+            history.record(
+                self.cfg, raw=raw, text="", wav=wav,
+                duration=duration, latency=latency,
+                model=self.transcriber.loaded.name if self.transcriber.loaded else None,
+                device=self.transcriber.loaded.device if self.transcriber.loaded else None,
+                injected="command", mode=mode, trigger=trigger,
+            )
+        except Exception:
+            log.debug("写历史失败", exc_info=True)
+        self._apply_action(action)
+
+    def _apply_action(self, action) -> None:
+        """执行命令词的动作：按键、或退出听写。"""
+        if action.key:
+            ok = inject_mod.press(action.key)
+            log.info("命令词：按键 %s（%s）", action.key, "成功" if ok else "失败")
+            if not ok:
+                # 按键失败必须说。用户以为按下去了，实际什么也没发生，
+                # 而屏幕上又没有任何痕迹可查
+                notify.error(f"按键 {action.key} 失败（ydotoold 在跑吗？）")
+        if action.stop:
+            log.info("命令词：退出听写")
+            notify.notify("🎤 已按终止词停止监听")
+            # 不能在这里直接 set_listen_mode：本函数跑在 listen 的 worker 线程上，
+            # 而关闭常开模式要 join 这个 worker，自己等自己就死锁了
+            threading.Thread(target=self.set_listen_mode, args=("off",),
+                             daemon=True).start()
 
 
 def run(cfg: Config) -> int:

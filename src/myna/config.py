@@ -99,6 +99,7 @@ class ListenConfig:
     engine: str = "openwakeword"   # openwakeword | asr（唤醒词引擎，M4 才用上）
     wake_words: list[str] = field(default_factory=list)
     threshold: float = 0.5         # 唤醒词得分阈值
+    # 终止词。留空即用 commands.DEFAULT_STOPS（停止听写 / 听写结束 / …）
     stop_words: list[str] = field(default_factory=list)
     silence_ms: float = 3000       # 听写模式静音这么久就收尾（唤醒词模式用）
 
@@ -131,6 +132,8 @@ class Config:
     history: HistoryConfig = field(default_factory=HistoryConfig)
     models: ModelsConfig = field(default_factory=ModelsConfig)
     hotwords: dict[str, str] = field(default_factory=dict)
+    # 命令词：说这个词就按那个键。值留空可删掉一个默认词，见 commands.py
+    commands: dict[str, str] = field(default_factory=dict)
 
 
 def _build(cls, data: dict):
@@ -194,6 +197,7 @@ def load(path: Path | None = None) -> Config:
         history=_build(HistoryConfig, raw.get("history", {})),
         models=_build(ModelsConfig, raw.get("models", {})),
         hotwords={str(k): str(v) for k, v in raw.get("hotwords", {}).items()},
+        commands={str(k): str(v) for k, v in raw.get("commands", {}).items()},
     )
     _export_cache_dir(cfg)
     return cfg

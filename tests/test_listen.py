@@ -3,6 +3,8 @@
 音频设备和模型全部打桩——这里验的是接线对不对，不是识别准不准。
 """
 
+import time
+
 import pytest
 
 from myna import daemon as daemon_mod
@@ -177,3 +179,82 @@ def test_restart_after_stop_still_works(listener, monkeypatch):
             listener.fake_stream.push(frame)
         listener.set_mode(Mode.OFF)
     assert len(listener.delivered) == 2   # 两轮都出了段
+
+
+# ---------- 命令词（M2） ----------
+
+
+@pytest.fixture
+def dd(monkeypatch):
+    """带打桩注入的 daemon，用来验命令词走完整条投递路径。"""
+    for name in ("notify", "recording", "transcribing", "error", "result"):
+        monkeypatch.setattr(daemon_mod.notify, name, lambda *a, **k: None)
+    dae = Daemon(Config())
+    calls = {"inject": [], "press": []}
+    monkeypatch.setattr(daemon_mod.inject_mod, "inject",
+                        lambda text, cfg: (calls["inject"].append(text),
+                                           type("R", (), {"ok": True,
+                                                          "on_clipboard": True,
+                                                          "detail": "ok"})())[1])
+    monkeypatch.setattr(daemon_mod.inject_mod, "press",
+                        lambda key: (calls["press"].append(key), True)[1])
+    dae.calls = calls
+    return dae
+
+
+def test_enter_command_presses_key_instead_of_typing(dd):
+    """说「回车」要按回车键，不是把「回车」两个字打出去。"""
+    dd.deliver_text("回车。", mode="talk")
+    assert dd.calls["press"] == ["enter"]
+    assert dd.calls["inject"] == []
+
+
+def test_text_is_injected_before_the_key(dd):
+    """「……然后回车」：先把话打出去再按回车。顺序反了，前面那句就被留在上一行。"""
+    dd.deliver_text("这句话发出去，然后回车", mode="talk")
+    assert dd.calls["inject"] == ["这句话发出去，然后"]
+    assert dd.calls["press"] == ["enter"]
+
+
+def test_key_press_failure_is_reported(dd, monkeypatch):
+    """按键失败必须说：用户以为按下去了，屏幕上却没有任何痕迹可查。"""
+    monkeypatch.setattr(daemon_mod.inject_mod, "press", lambda key: False)
+    errs = []
+    monkeypatch.setattr(daemon_mod.notify, "error", lambda m: errs.append(m))
+    dd.deliver_text("回车", mode="talk")
+    assert errs and "enter" in errs[0]
+
+
+def test_commands_do_not_apply_in_key_mode(dd):
+    """按键模式是「按下才录」，说什么就是想打什么——否则「回车」这两个字
+    永远打不出来。"""
+    dd.deliver_text("回车", mode="key")
+    assert dd.calls["inject"] == ["回车"]
+    assert dd.calls["press"] == []
+
+
+def test_stop_word_stops_listening_without_deadlocking(dd, monkeypatch):
+    """终止词跑在 listen 的 worker 线程上，而关闭常开模式要 join 这个 worker。
+    直接调用就是自己等自己，必须转交别的线程。"""
+    monkeypatch.setattr("myna.vad.load", lambda **kw: FakeVad([]))
+    monkeypatch.setattr(listen_mod, "AudioStream", FakeStream)
+    dd.set_listen_mode("talk")
+    assert dd.listen_mode == "talk"
+
+    done = []
+    orig = dd.set_listen_mode
+    monkeypatch.setattr(dd, "set_listen_mode",
+                        lambda m: (done.append(m), orig(m))[1])
+    dd.deliver_text("听写结束。", mode="talk")
+    for _ in range(200):          # 动作转交了线程，等它落地
+        if done:
+            break
+        time.sleep(0.01)
+    assert done == ["off"]
+    assert dd.calls["press"] == []      # 终止词不该顺手按个键
+
+
+def test_plain_sentence_in_talk_mode_is_untouched(dd):
+    dd.deliver_text("今天天气很好，我们一起去公园散步吧。", mode="talk")
+    assert dd.calls["inject"] == ["今天天气很好，我们一起去公园散步吧。"]
+    assert dd.calls["press"] == []

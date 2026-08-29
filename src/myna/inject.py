@@ -24,6 +24,10 @@ KEYCODES = {
     "alt": 56, "leftalt": 56,
     "super": 125, "meta": 125, "win": 125,
     "v": 47, "insert": 110,
+    # 命令词（说「回车」按回车）用得上的一组。顺带让 paste_key 也能配这些键
+    "enter": 28, "return": 28, "kpenter": 96,
+    "tab": 15, "esc": 1, "escape": 1, "backspace": 14, "delete": 111,
+    "space": 57, "up": 103, "down": 108, "left": 105, "right": 106,
 }
 
 
