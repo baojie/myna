@@ -258,3 +258,30 @@ def test_plain_sentence_in_talk_mode_is_untouched(dd):
     dd.deliver_text("今天天气很好，我们一起去公园散步吧。", mode="talk")
     assert dd.calls["inject"] == ["今天天气很好，我们一起去公园散步吧。"]
     assert dd.calls["press"] == []
+
+
+def test_quiet_period_with_high_peak_is_flagged_as_a_bug(listener, caplog):
+    """久久不出段时要留证：峰值越过门限却没切出段，那是 bug，不是没人说话。
+    这两种情况原先在日志里长得一模一样，「漏了一句」永远查不出是哪一种。"""
+    listener.QUIET_REPORT_SEC = 0.0        # 立刻触发，不用真等
+    listener.cfg.listen.vad_threshold = 0.35
+    listener._quiet_since = 1.0            # 装作已经静了一会儿
+    with caplog.at_level("INFO", logger="myna"):
+        listener._note_quiet(0.9, emitted=False)
+    assert "这是 bug" in caplog.text
+
+
+def test_quiet_period_with_low_peak_is_reported_as_silence(listener, caplog):
+    listener.QUIET_REPORT_SEC = 0.0
+    listener.cfg.listen.vad_threshold = 0.35
+    listener._quiet_since = 1.0
+    with caplog.at_level("INFO", logger="myna"):
+        listener._note_quiet(0.05, emitted=False)
+    assert "确实没听到说话" in caplog.text
+
+
+def test_emitting_a_segment_resets_the_quiet_window(listener):
+    listener._quiet_since = 1.0
+    listener._quiet_peak = 0.9
+    listener._note_quiet(0.9, emitted=True)
+    assert listener._quiet_peak == 0.0

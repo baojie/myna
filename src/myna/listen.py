@@ -77,6 +77,11 @@ class Listener:
         self._worker: threading.Thread | None = None
         self._lock = threading.Lock()
         self._counter = 0
+        # 静默期取证：「你没说话」和「我没听见」在日志里长得一模一样，
+        # 于是「漏掉了一句」永远查不出是哪一种。记下这段时间 VAD 的峰值，
+        # 就能把两者分开——峰值贴地是真没声音，峰值很高却没出段才是 bug
+        self._quiet_since = 0.0
+        self._quiet_peak = 0.0
 
     # ---------- 对外 ----------
 
@@ -183,8 +188,37 @@ class Listener:
             log.debug("VAD 出错，跳过一帧", exc_info=True)
             return
         out = seg.feed(score, frame)
+        self._note_quiet(score, emitted=out is not None)
         if out is not None:
             self._q.put((self.mode.value, out))
+
+    QUIET_REPORT_SEC = 15.0
+
+    def _note_quiet(self, score: float, *, emitted: bool) -> None:
+        """久久不出段时，把这段时间听到的最大动静记一笔。"""
+        now = time.monotonic()
+        if emitted:
+            self._quiet_since = now
+            self._quiet_peak = 0.0
+            return
+        if not self._quiet_since:
+            self._quiet_since = now
+            return
+        self._quiet_peak = max(self._quiet_peak, score)
+        elapsed = now - self._quiet_since
+        if elapsed < self.QUIET_REPORT_SEC:
+            return
+        peak = self._quiet_peak
+        thr = self.cfg.listen.vad_threshold
+        if peak >= thr:
+            # 越过了门限却没出段，说明问题在切段这边，不是没听见
+            log.warning("已 %.0fs 没有出段，但期间 VAD 峰值到过 %.2f（门限 %.2f）"
+                        "——听见了却没切出来，这是 bug", elapsed, peak, thr)
+        else:
+            log.info("已 %.0fs 没有出段，期间 VAD 峰值仅 %.2f（门限 %.2f）"
+                     "——这段时间确实没听到说话", elapsed, peak, thr)
+        self._quiet_since = now
+        self._quiet_peak = 0.0
 
     # ---------- 转写 worker ----------
 

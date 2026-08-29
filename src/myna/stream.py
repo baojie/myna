@@ -144,10 +144,25 @@ class AudioStream:
         proc = self._proc
         if proc is None or proc.stdout is None:
             return
+        # 卡顿检测。转写和注入跑在别的线程里，但 Python 有 GIL——如果它们把
+        # 采集线程饿住，我们就来不及读 ffmpeg 的管道，内核缓冲写满后 ffmpeg
+        # 会丢采样。这种丢音是**完全无声**的：切段器根本没见过那段音频，
+        # 日志里连「丢弃」都不会有，症状就是「说的话有漏掉的」而查无对证
+        # 首帧不参与判断：ffmpeg 起来、连上 pulse、吐出第一帧本来就要两三百毫秒，
+        # 拿它当卡顿报警是误报，而一个会误报的诊断比没有诊断更坏
+        last = 0.0
         while not self._stop.is_set():
             frame = proc.stdout.read(FRAME_BYTES)
             if not frame or len(frame) < FRAME_BYTES:
                 return  # EOF / ffmpeg 退出，交给外层重开
+            now = time.monotonic()
+            gap = (now - last) * 1000 if last else 0.0
+            last = now
+            # 一帧 32ms，正常读回来的间隔就在这个量级。超过 4 帧说明这条线程
+            # 被饿住过，那段时间的音频很可能已经被内核/ffmpeg 丢了
+            if gap > 4 * FRAME_MS:
+                log.warning("音频采集卡顿 %.0fms（约 %.0f 帧），这段时间的声音"
+                            "可能已经丢失", gap, gap / FRAME_MS)
             with self._lock:
                 self._ring.append(frame)
                 subs = list(self._subs)
