@@ -352,6 +352,19 @@ def doctor() -> list[tuple[bool, str, str]]:
                 f"可用，将用 {cfg.asr.model} / float16"
                 if gpu else f"不可用，将降级 {cfg.asr.fallback_model} / CPU（精度下降）"))
 
+    # 常开模式（myna listen talk）用的切句 VAD。缺了不影响按键模式，所以
+    # 一律报通过，但要说清楚会退化成什么样——退化是静默的，最该被看见
+    try:
+        from .vad import model_path
+        p = model_path(allow_download=False)
+        out.append((True, "Silero VAD（对话模式）",
+                    f"已就绪：{p}" if p else
+                    "未下载，首次 myna listen talk 时自动拉取（2MB）；"
+                    "无网时退化为能量门限，切句会糙一些"))
+    except Exception as e:
+        out.append((True, "Silero VAD（对话模式）",
+                    f"不可用（{e}），对话模式将用能量门限切句"))
+
     try:
         import opencc  # noqa: F401
         out.append((True, "opencc（可选）", "已安装，繁转简可用"))

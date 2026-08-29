@@ -78,6 +78,8 @@ def record(
     model: str | None = None,
     device: str | None = None,
     injected: str = "",
+    mode: str = "key",      # key（按键）| talk（对话模式）| wake（唤醒词）
+    trigger: str = "",      # 常开模式下这一段是怎么切出来的：silence / maxlen / flush
 ) -> str | None:
     """写一条历史。返回记录 id；未启用或出错时返回 None（调用方无需处理）。"""
     if not getattr(cfg, "history", None) or not cfg.history.enabled:
@@ -108,6 +110,9 @@ def record(
             "model": model,
             "device": device,
             "injected": injected,             # ok | clipboard | fail
+            # 常开模式的误识别样本比按键模式珍贵得多，调阈值全靠这两列
+            "mode": mode,
+            "trigger": trigger,
             "hotwords_hit": _hotwords_hit(raw, cfg.hotwords),
             "audio": audio_rel,
         }

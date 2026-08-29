@@ -91,6 +91,27 @@ class ModelsConfig:
 
 
 @dataclass
+class ListenConfig:
+    """麦克风常开的两种模式。默认关着——「一直在听」必须是用户显式打开的。"""
+
+    # off | wake（唤醒词）| talk（对话模式），daemon 启动时的默认模式
+    mode: str = "off"
+    engine: str = "openwakeword"   # openwakeword | asr（唤醒词引擎，M4 才用上）
+    wake_words: list[str] = field(default_factory=list)
+    threshold: float = 0.5         # 唤醒词得分阈值
+    stop_words: list[str] = field(default_factory=list)
+    silence_ms: float = 3000       # 听写模式静音这么久就收尾（唤醒词模式用）
+
+    # ---- 切段参数，对话模式的手感全在这几个数上 ----
+    vad_threshold: float = 0.5     # Silero VAD 判为语音的分数线
+    speech_start_ms: float = 200   # 连续这么久是语音才算开始说话，滤掉咳嗽和键盘
+    segment_silence_ms: float = 600  # 静音这么久算一句说完，切段送识别
+    min_segment_ms: float = 400    # 短于此的段丢弃（等价于按键模式的 min_seconds）
+    max_segment_sec: float = 20    # 一直不停顿也强制切，免得延迟无上限
+    pre_pad_ms: float = 400        # 段首回补的音频，防止吞掉第一个字（VAD 起判本身有延迟）
+
+
+@dataclass
 class TrayConfig:
     # 顶栏状态图标。缺 GTK/AppIndicator 时自动跳过，不影响 daemon 本身
     enabled: bool = True
@@ -103,6 +124,7 @@ class Config:
     inject: InjectConfig = field(default_factory=InjectConfig)
     postprocess: PostprocessConfig = field(default_factory=PostprocessConfig)
     tray: TrayConfig = field(default_factory=TrayConfig)
+    listen: ListenConfig = field(default_factory=ListenConfig)
     history: HistoryConfig = field(default_factory=HistoryConfig)
     models: ModelsConfig = field(default_factory=ModelsConfig)
     hotwords: dict[str, str] = field(default_factory=dict)
@@ -165,6 +187,7 @@ def load(path: Path | None = None) -> Config:
         inject=_build(InjectConfig, raw.get("inject", {})),
         postprocess=_build(PostprocessConfig, raw.get("postprocess", {})),
         tray=_build(TrayConfig, raw.get("tray", {})),
+        listen=_build(ListenConfig, raw.get("listen", {})),
         history=_build(HistoryConfig, raw.get("history", {})),
         models=_build(ModelsConfig, raw.get("models", {})),
         hotwords={str(k): str(v) for k, v in raw.get("hotwords", {}).items()},

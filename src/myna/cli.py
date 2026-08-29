@@ -41,7 +41,8 @@ def _autostart() -> bool:
 
 def _service_active() -> bool:
     import subprocess
-    return subprocess.run(["systemctl", "--user", "is-active", "--quiet", "myna.service"]).returncode == 0
+    return subprocess.run(
+        ["systemctl", "--user", "is-active", "--quiet", "myna.service"]).returncode == 0
 
 
 def _simple(cmd: str, payload: dict | None = None) -> int:
@@ -74,6 +75,10 @@ def _simple(cmd: str, payload: dict | None = None) -> int:
 
 def _report(resp: dict) -> int:
     if resp.get("ok"):
+        # 常开模式下 toggle 是熄火开关，此时该报的是模式而不是状态
+        if resp.get("mode") is not None:
+            print(f"{resp['mode']}（常开模式）")
+            return 0
         print(resp.get("state", ""))
         return 0
     print(resp.get("error", "失败"), file=sys.stderr)
@@ -111,7 +116,8 @@ def cmd_status(args) -> int:
         return 0
     label = {"model": "模型", "device": "设备", "compute_type": "计算类型",
              "state": "状态", "degraded": "已降级", "elapsed": "已录制(秒)",
-             "last_text": "上次结果", "socket": "socket"}
+             "last_text": "上次结果", "socket": "socket",
+             "mode": "常开模式", "queue_depth": "待转写段数"}
     for k, v in resp.items():
         if k == "ok" or v in (None, ""):
             continue
@@ -268,6 +274,28 @@ def cmd_history(args) -> int:
     return 0
 
 
+def cmd_listen(args) -> int:
+    """切换/查看常开模式。"""
+    try:
+        if not args.mode:
+            resp = request("status")
+            if resp.get("ok"):
+                print(resp.get("mode", "off"))
+                return 0
+        else:
+            resp = request("listen", payload={"mode": args.mode})
+    except DaemonUnavailable as e:
+        print(f"{e}。{HINT}", file=sys.stderr)
+        return 1
+    if resp.get("ok"):
+        print({"off": "已停止常开监听（按键模式仍可用）",
+               "wake": "等唤醒词中",
+               "talk": "对话模式：一直听着"}.get(resp.get("mode", ""), resp.get("mode", "")))
+        return 0
+    print(resp.get("error", "失败"), file=sys.stderr)
+    return 1
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         prog="myna", description="myna 八哥 —— Linux 桌面语音输入法")
@@ -280,6 +308,11 @@ def build_parser() -> argparse.ArgumentParser:
     sub.add_parser("start", help="开始录音").set_defaults(func=lambda a: _simple("start"))
     sub.add_parser("stop", help="停止录音并识别").set_defaults(func=lambda a: _simple("stop"))
     sub.add_parser("cancel", help="放弃本次录音").set_defaults(func=lambda a: _simple("cancel"))
+
+    lis = sub.add_parser("listen", help="常开监听模式：wake（唤醒词）/ talk（对话）/ off")
+    lis.add_argument("mode", nargs="?", choices=["off", "wake", "talk"],
+                     help="省略则显示当前模式")
+    lis.set_defaults(func=cmd_listen)
 
     st = sub.add_parser("status", help="查看状态")
     st.add_argument("--json", action="store_true")

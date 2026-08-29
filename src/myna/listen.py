@@ -1,0 +1,218 @@
+"""常开模式管理器：把采集、VAD、切段、转写串起来。
+
+daemon 只跟它打交道，不直接碰 stream/vad/segmenter。
+
+两条纪律：
+
+1. **切段在采集线程里做，转写在 worker 线程里做。** VAD 单帧不到 1ms，放在
+   采集线程没问题；转写是几百毫秒级的，放进去会直接把音频流堵死。
+2. **转写期间不改 daemon 状态。** 这是和按键模式最大的区别：按键模式转写时
+   进 TRANSCRIBING 并拒绝新录音，常开模式必须边转写边继续收音，否则说话人
+   稍快一点就丢句子。
+"""
+
+from __future__ import annotations
+
+import logging
+import queue
+import threading
+import time
+import wave
+from enum import Enum
+from pathlib import Path
+
+from . import notify
+from .config import Config, runtime_dir
+from .segmenter import Params, Segment, Segmenter
+from .stream import FRAME_MS, SAMPLE_RATE, AudioStream
+
+log = logging.getLogger("myna")
+
+
+class Mode(str, Enum):
+    OFF = "off"
+    WAKE = "wake"    # 等唤醒词（M4）
+    TALK = "talk"    # 对话模式：一直听，按停顿切句
+
+
+def parse_mode(name: str) -> Mode:
+    try:
+        return Mode(name.strip().lower())
+    except ValueError:
+        raise ValueError(f"不认识的模式：{name}（可用：off / wake / talk）") from None
+
+
+def write_wav(pcm: bytes, path: Path) -> Path:
+    """段落落成 wav。
+
+    刻意走文件而不是内存数组：两个 ASR 后端都吃文件路径，改成喂数组要各改
+    一遍、还得绕开 qwen3 的 _load_audio，风险远大于收益。写的是 tmpfs
+    （runtime_dir），代价是微秒级。
+    """
+    with wave.open(str(path), "wb") as w:
+        w.setnchannels(1)
+        w.setsampwidth(2)
+        w.setframerate(SAMPLE_RATE)
+        w.writeframes(pcm)
+    return path
+
+
+class Listener:
+    """常开模式。deliver 由 daemon 提供，签名见 Daemon.deliver_text。"""
+
+    def __init__(self, cfg: Config, transcriber, deliver,
+                 on_change=None, stream: AudioStream | None = None) -> None:
+        self.cfg = cfg
+        self.transcriber = transcriber
+        self.deliver = deliver
+        self.on_change = on_change
+        self.mode = Mode.OFF
+        self._stream = stream if stream is not None else AudioStream()
+        self._vad = None
+        self._seg: Segmenter | None = None
+        # 队列里存 (模式, 段)：模式必须在**入队时**钉住。转写完成时再去读
+        # self.mode 已经晚了——那会儿用户可能已经关掉常开模式，于是 talk
+        # 模式录下的段被记成 off，日后翻历史调阈值就查无对证
+        self._q: "queue.Queue[tuple[str, Segment] | None]" = queue.Queue()
+        self._worker: threading.Thread | None = None
+        self._lock = threading.Lock()
+        self._counter = 0
+
+    # ---------- 对外 ----------
+
+    @property
+    def active(self) -> bool:
+        return self.mode is not Mode.OFF
+
+    @property
+    def queue_depth(self) -> int:
+        return self._q.qsize()
+
+    def set_mode(self, mode: Mode) -> None:
+        with self._lock:
+            if mode is self.mode:
+                return
+            if mode is Mode.OFF:
+                self._teardown()
+            else:
+                if self.mode is Mode.OFF:
+                    self._setup()
+                self.mode = mode
+                if self._seg is not None:
+                    self._seg.reset()
+                if self._vad is not None:
+                    self._vad.reset()
+        self._notify_change()
+
+    def shutdown(self) -> None:
+        with self._lock:
+            self._teardown()
+
+    def params(self) -> Params:
+        c = self.cfg.listen
+        return Params(threshold=c.vad_threshold,
+                      speech_start_ms=c.speech_start_ms,
+                      segment_silence_ms=c.segment_silence_ms,
+                      min_segment_ms=c.min_segment_ms,
+                      max_segment_sec=c.max_segment_sec,
+                      pre_pad_ms=c.pre_pad_ms)
+
+    # ---------- 起停 ----------
+
+    def _setup(self) -> None:
+        from . import vad as vad_mod
+
+        # 清掉上一轮可能残留的毒丸。故障路径会重复调用 _teardown，多出来的
+        # None 会让这一轮新起的 worker 一上来就退出——症状是「开了对话模式
+        # 但永远不出字」，而日志里一切正常
+        while not self._q.empty():
+            try:
+                self._q.get_nowait()
+            except queue.Empty:
+                break
+
+        self._vad = vad_mod.load()
+        self._seg = Segmenter(self.params(), FRAME_MS)
+        self._worker = threading.Thread(target=self._run_worker, daemon=True)
+        self._worker.start()
+        self._stream.subscribe(self._on_frame)
+        self._stream.start(on_fatal=self._on_fatal)
+
+    def _teardown(self) -> None:
+        if self._worker is None and self._seg is None and self.mode is Mode.OFF:
+            return  # 已经拆过了（故障回调和显式关闭可能撞在一起）
+        was = self.mode
+        self.mode = Mode.OFF
+        self._stream.unsubscribe(self._on_frame)
+        self._stream.stop()
+        if self._seg is not None:
+            tail = self._seg.flush()  # 攒着的半句不白扔
+            if tail is not None:
+                self._q.put((was.value, tail))
+        self._q.put(None)  # 毒丸：让 worker 干完手上的活再退
+        w = self._worker
+        self._worker = None
+        if w is not None and w is not threading.current_thread():
+            w.join(timeout=30)
+        self._seg = None
+        self._vad = None
+
+    def _on_fatal(self, msg: str) -> None:
+        notify.error(msg)
+        with self._lock:
+            self._teardown()
+        self._notify_change()
+
+    def _notify_change(self) -> None:
+        if self.on_change is not None:
+            try:
+                self.on_change(self.mode)
+            except Exception:
+                log.debug("模式回调出错", exc_info=True)
+
+    # ---------- 采集线程 ----------
+
+    def _on_frame(self, frame: bytes) -> None:
+        seg, vad = self._seg, self._vad
+        if seg is None or vad is None or self.mode is not Mode.TALK:
+            return
+        try:
+            score = vad.score(frame)
+        except Exception:
+            log.debug("VAD 出错，跳过一帧", exc_info=True)
+            return
+        out = seg.feed(score, frame)
+        if out is not None:
+            self._q.put((self.mode.value, out))
+
+    # ---------- 转写 worker ----------
+
+    def _run_worker(self) -> None:
+        while True:
+            item = self._q.get()
+            if item is None:
+                return
+            try:
+                self._transcribe(*item)
+            except Exception:
+                log.exception("常开模式转写出错")
+
+    def _transcribe(self, mode: str, seg: Segment) -> None:
+        depth = self._q.qsize()
+        if depth >= 3:
+            # 模型跟不上说话速度。只告警不自动降档——静默换模型比慢更让人困惑
+            log.warning("转写队列积压 %d 段，模型跟不上，考虑换更快的档位", depth)
+
+        self._counter += 1
+        wav = runtime_dir() / f"seg-{self._counter}.wav"
+        write_wav(seg.pcm, wav)
+        try:
+            t = time.monotonic()
+            raw = self.transcriber.transcribe(wav)
+            latency = time.monotonic() - t
+            log.info("[%s] 段 %.1fs（%s）识别 %.2fs：%r",
+                     mode, seg.duration, seg.reason, latency, raw)
+            self.deliver(raw, wav=wav, duration=seg.duration, latency=latency,
+                         mode=mode, trigger=seg.reason)
+        finally:
+            wav.unlink(missing_ok=True)

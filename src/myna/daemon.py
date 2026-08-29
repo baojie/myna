@@ -42,6 +42,7 @@ class Daemon:
         self._server: socket.socket | None = None
         self._last_text = ""
         self._switching = False  # 模型热切换进行中，防重入
+        self.listener = None  # 常开模式（唤醒词/对话），延迟创建
         # 状态变化钩子，托盘图标用它刷新。回调在持锁时被调用，
         # 实现方必须立刻返回（托盘用 GLib.idle_add 转交主线程）。
         self.on_state_change: "Callable[[State], None] | None" = None
@@ -100,6 +101,8 @@ class Daemon:
 
     def shutdown(self) -> None:
         self._stop.set()
+        if self.listener is not None:
+            self.listener.shutdown()  # 停采集，攒着的半句仍会转写完
         with self.lock:
             if self.state is State.RECORDING:
                 self.recorder.cancel()
@@ -147,6 +150,8 @@ class Daemon:
         if cmd == "switch":
             return self.switch_model(req.get("model", ""),
                                      allow_download=req.get("allow_download", True))
+        if cmd == "listen":
+            return self.set_listen_mode(req.get("mode", ""))
         if cmd == "models":
             return self.models_info()
         if cmd == "paste_key":
@@ -167,6 +172,8 @@ class Daemon:
             "compute_type": loaded.compute_type if loaded else None,
             "degraded": loaded.degraded if loaded else None,
             "switching": self._switching,
+            "mode": self.listen_mode,
+            "queue_depth": self.listener.queue_depth if self.listener else 0,
             "paste_key": self.cfg.inject.paste_key,
             "elapsed": round(self.recorder.elapsed, 1),
             "last_text": self._last_text,
@@ -174,6 +181,10 @@ class Daemon:
         }
 
     def toggle(self) -> dict:
+        # 常开模式下这个键改当熄火开关。它是人在慌乱时唯一会按的键——
+        # 说错话、识别乱跳的时候，「让它立刻停下」比「再录一段」有用得多
+        if self.listener is not None and self.listener.active:
+            return self.set_listen_mode("off")
         with self.lock:
             state = self.state
         if state is State.RECORDING:
@@ -185,6 +196,9 @@ class Daemon:
         return self.start()
 
     def start(self) -> dict:
+        if self.listener is not None and self.listener.active:
+            return {"ok": False, "state": self.state.value,
+                    "error": "常开模式运行中，先 myna listen off"}
         with self.lock:
             if self.state is not State.IDLE:
                 return {"ok": False, "state": self.state.value, "error": "非空闲状态"}
@@ -215,6 +229,57 @@ class Daemon:
             self._set_state(State.IDLE)
         notify.notify("🚫 已放弃本次录音")
         return {"ok": True, "state": State.IDLE.value}
+
+    @property
+    def listen_mode(self) -> str:
+        return self.listener.mode.value if self.listener is not None else "off"
+
+    def set_listen_mode(self, name: str) -> dict:
+        """切换常开模式（off / wake / talk）。
+
+        只在空闲时切：录音/识别中途改采集方式，等于让两路 ffmpeg 抢同一个
+        麦克风源，和 switch_model 同一个道理。
+        """
+        from .listen import Listener, Mode, parse_mode
+
+        try:
+            mode = parse_mode(name)
+        except ValueError as e:
+            return {"ok": False, "error": str(e)}
+
+        if mode is Mode.WAKE:
+            # 唤醒词引擎还没实现。放行的话，麦克风会开着却什么也不做——
+            # 「一直在听但没有任何功能」是这套里最不能接受的一种状态
+            return {"ok": False, "mode": self.listen_mode,
+                    "error": "唤醒词模式尚未实现（见 ref/spec/listen-modes.md 的 M4），"
+                             "现在可用的是 talk"}
+
+        with self.lock:
+            if self.state is not State.IDLE:
+                return {"ok": False, "state": self.state.value,
+                        "error": "正在录音/识别，稍后再切换模式"}
+
+        if self.listener is None:
+            if mode is Mode.OFF:
+                return {"ok": True, "mode": "off"}
+            self.listener = Listener(
+                self.cfg, self.transcriber, self.deliver_text,
+                on_change=lambda m: self._set_state(self.state))
+
+        try:
+            self.listener.set_mode(mode)
+        except Exception as e:
+            log.exception("切换常开模式失败")
+            notify.error(f"常开模式启动失败：{e}")
+            return {"ok": False, "mode": self.listen_mode, "error": str(e)}
+
+        log.info("常开模式：%s", self.listen_mode)
+        notify.notify({"off": "🎤 已停止常开监听",
+                       "wake": "👂 等唤醒词中……",
+                       "talk": "👂 对话模式：我一直听着，说「回车」可以换行"}[self.listen_mode])
+        self._set_state(self.state)  # 让托盘刷新
+        # 带上 state：快捷键熄火走的也是这条路，客户端的通用打印要有东西可打
+        return {"ok": True, "mode": self.listen_mode, "state": self.state.value}
 
     def models_info(self) -> dict:
         """所有档位的下载状态、体积、仓库名与本地路径，给托盘对话框和 CLI 用。"""
@@ -333,9 +398,18 @@ class Daemon:
         t = time.monotonic()
         raw = self.transcriber.transcribe(wav)
         latency = time.monotonic() - t
-        text = postprocess.process(raw, self.cfg)
-        log.info("识别 %.1fs 音频用时 %.1fs：%r", duration, latency, text)
+        log.info("识别 %.1fs 音频用时 %.1fs", duration, latency)
+        self.deliver_text(raw, wav=wav, duration=duration, latency=latency)
 
+    def deliver_text(self, raw: str, *, wav: Path | None = None,
+                     duration: float = 0.0, latency: float = 0.0,
+                     mode: str = "key", trigger: str = "") -> str:
+        """后处理 → 注入 → 存档 → 通知。按键模式和常开模式共用这一条尾巴。
+
+        共用不是为了少写几行，是为了让两条路径的历史存档格式、失败兜底、
+        剪贴板保底行为**不可能**走偏——它们分开写迟早会分叉。
+        """
+        text = postprocess.process(raw, self.cfg)
         loaded = self.transcriber.loaded
 
         def _archive(injected: str) -> None:
@@ -349,26 +423,31 @@ class Daemon:
                     duration=duration, latency=latency,
                     model=loaded.name if loaded else None,
                     device=loaded.device if loaded else None,
-                    injected=injected,
+                    injected=injected, mode=mode, trigger=trigger,
                 )
             except Exception:
                 log.debug("写历史失败", exc_info=True)
 
         if not text:
             _archive("empty")  # 空结果也是样本：能看出 VAD 或阈值是不是太狠
-            notify.error("未识别到语音")
-            return
+            if mode == "key":
+                # 常开模式下这事经常发生（一声咳嗽切出一段），弹通知只会变噪音
+                notify.error("未识别到语音")
+            return ""
 
         self._last_text = text
         result = inject_mod.inject(text, self.cfg.inject)
         _archive("ok" if result.ok else ("clipboard" if result.on_clipboard else "fail"))
         if result.ok:
-            notify.result(text)
+            # 常开模式一句一条通知会刷屏，成功就不吵了；失败仍然必须说
+            if mode == "key":
+                notify.result(text)
         elif result.on_clipboard:
             notify.notify(f"📋 {text[:30]}…… 已复制，请手动粘贴")
         else:
             notify.error(result.detail)
         log.info("注入：%s", result.detail)
+        return text
 
 
 def run(cfg: Config) -> int:
@@ -388,6 +467,13 @@ def run(cfg: Config) -> int:
 
     d = Daemon(cfg)
     d.preload()
+
+    # 常开模式默认关着（见 ListenConfig）。配置里显式打开的才自动进入——
+    # 「一直在听」不能是装完就悄悄生效的事
+    if cfg.listen.mode != "off":
+        r = d.set_listen_mode(cfg.listen.mode)
+        if not r.get("ok"):
+            log.warning("配置里的常开模式启动失败：%s", r.get("error"))
 
     tray = None
     if cfg.tray.enabled:
