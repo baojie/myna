@@ -22,12 +22,37 @@ GLib = None
 
 # 用系统主题里的 symbolic 图标，顶栏会自动按主题渲染成单色，
 # 不必自带图标文件，也就不会在深浅色主题下瞎掉。
+# 六种状态六个图标。麦克风常开时**必须在顶栏看得出来**——这不是装饰，
+# 是隐私红线：「一直在听」和「按了才听」在感受上是两件事，用户有权一眼看到
+# 现在是哪一种。
 ICONS = {
-    "idle": "audio-input-microphone-symbolic",
-    "recording": "media-record-symbolic",
-    "transcribing": "content-loading-symbolic",
+    "idle": "audio-input-microphone-symbolic",          # 待机（按键模式）
+    "recording": "media-record-symbolic",               # 按键录音中
+    "transcribing": "content-loading-symbolic",         # 识别中
+    "waiting": "microphone-sensitivity-low-symbolic",   # 等唤醒词：开着但被动
+    "listening": "media-record-symbolic",               # 听写中：正在收你的话
+    "muted": "microphone-sensitivity-muted-symbolic",   # 闭麦（机器在放声音）
     "error": "dialog-warning-symbolic",
 }
+
+# 图标不在当前主题里时的退路。上面几个分属 Yaru/Adwaita/breeze，装了别的主题
+# 就可能缺——而缺的表现是**顶栏一片空白**，又一个静默失效。
+ICON_FALLBACK = "audio-input-microphone-symbolic"
+
+# 图标旁边的短文字。图标本身只有十几像素，光靠形状分辨「在等」和「在听」
+# 太吃力，配一个词才真的一眼可辨
+BADGES = {
+    "recording": "● 录音中",
+    "waiting": "👂 等唤醒",
+    "listening": "● 听写中",
+    "muted": "🔇 闭麦",
+}
+
+MODES = [
+    ("off", "待机（只用快捷键）"),
+    ("wake", "唤醒词（喊一声再说）"),
+    ("talk", "对话（一直听）"),
+]
 
 # 粘贴方式。终端用 Ctrl+Shift+V，普通输入框用 Ctrl+V，而 Wayland 下探测不到
 # 焦点窗口是谁（GNOME Introspect 拒绝访问），自动分辨做不到，只能让用户切。
@@ -41,6 +66,9 @@ LABELS = {
     "idle": "待机",
     "recording": "正在录音…… 再按快捷键结束",
     "transcribing": "识别中……",
+    "waiting": "等唤醒词…… 喊一声就开始听写",
+    "listening": "正在听你说话",
+    "muted": "已闭麦（机器正在放声音）",
 }
 
 
@@ -119,6 +147,7 @@ class Tray:
         # 那不是用户点的。不屏蔽的话每次启动都会「自己点自己」——实测导致
         # 启动时白切两次模型（small→large-v3，十几秒和一次显存搬运全浪费）
         self._suppress = 0
+        self._last_visual = "idle"  # 定时刷新靠它判断「有没有变」，避免无谓重绘
 
 
         self.indicator = AppIndicator.Indicator.new(
@@ -155,9 +184,20 @@ class Tray:
         self.paste_item = Gtk.MenuItem(label="粘贴方式")
         self.paste_item.set_submenu(self.paste_menu)
 
+        # 「监听模式」子菜单。麦克风常开这件事必须能在顶栏里开关，只能靠
+        # 命令行的话，用户想立刻停下时手边没有工具
+        self.mode_items: dict[str, Gtk.RadioMenuItem] = {}
+        self._build_mode_menu()
+        self.mode_item = Gtk.MenuItem(label="监听模式")
+        self.mode_item.set_submenu(self.mode_menu)
+
+        self.mute_item = Gtk.CheckMenuItem(label="闭麦（暂停识别）")
+        self.mute_item.connect("activate", self._on_mute)
+
         menu = Gtk.Menu()
         for item in (self.status_item, Gtk.SeparatorMenuItem(),
                      self.toggle_item, self.cancel_item, Gtk.SeparatorMenuItem(),
+                     self.mode_item, self.mute_item, Gtk.SeparatorMenuItem(),
                      self.copy_item, self.model_item, self.paste_item,
                      Gtk.SeparatorMenuItem(),
                      self.about_item, self.quit_item):
@@ -175,18 +215,57 @@ class Tray:
         """从任意线程调用；只做一次 idle_add，绝不阻塞 daemon 的锁。"""
         self.GLib.idle_add(self._apply, state.value)
 
+    def visual_state(self, state: str) -> str:
+        """把 daemon 的状态 + 常开模式 + 闸门，归成一个「顶栏该显示什么」。
+
+        优先级是有讲究的：**闭麦压过一切**。麦克风被闸门关着的时候，界面上
+        再显示「正在听」就是在骗人——用户会对着一个不收音的麦克风说话。
+        """
+        d = self.daemon
+        if state in ("recording", "transcribing"):
+            return state              # 按键模式进行中，与常开模式无关
+        mode = d.listen_mode
+        if mode == "off":
+            return "idle"
+        if d.muted:
+            return "muted"
+        if mode == "talk" or (d.listener is not None and d.listener.dictating):
+            return "listening"
+        return "waiting"
+
     def _apply(self, state: str) -> bool:
-        self.indicator.set_icon_full(ICONS.get(state, ICONS["idle"]), state)
-        self.status_item.set_label(LABELS.get(state, state))
-        self.toggle_item.set_label("停止并识别" if state == "recording" else "开始录音")
-        self.toggle_item.set_sensitive(state != "transcribing")
-        self.cancel_item.set_sensitive(state == "recording")
+        vis = self.visual_state(state)
+        self._last_visual = vis
+        self.indicator.set_icon_full(self._icon(vis), vis)
+        self.status_item.set_label(LABELS.get(vis, vis))
+        self.toggle_item.set_label(
+            "停止监听" if vis in ("waiting", "listening", "muted")
+            else ("停止并识别" if vis == "recording" else "开始录音"))
+        self.toggle_item.set_sensitive(vis != "transcribing")
+        self.cancel_item.set_sensitive(vis == "recording")
         self.copy_item.set_sensitive(bool(self.daemon._last_text))
         self._refresh_model()
         self._refresh_paste()
-        # 录音时把状态写到图标旁边，扫一眼就知道它在听
-        self.indicator.set_label("● 录音中" if state == "recording" else "", "myna")
+        self._refresh_mode()
+        # 图标只有十几像素，光靠形状分辨「在等」和「在听」太吃力，配个词才一眼可辨
+        self.indicator.set_label(BADGES.get(vis, ""), "myna")
         return False  # 一次性回调
+
+    def _icon(self, vis: str) -> str:
+        """取图标名，主题里没有就退回通用麦克风。
+
+        缺图标的表现是**顶栏一片空白**——又一个静默失效，而且用户只会觉得
+        「图标没了」，不会想到是主题缺了某个 symbolic。
+        """
+        name = ICONS.get(vis, ICONS["idle"])
+        try:
+            theme = self.Gtk.IconTheme.get_default()
+            if theme is not None and not theme.has_icon(name):
+                log.debug("主题里没有图标 %s，退回 %s", name, ICON_FALLBACK)
+                return ICON_FALLBACK
+        except Exception:
+            pass
+        return name
 
     # ---------- 菜单 ----------
 
@@ -216,6 +295,51 @@ class Tray:
                 sub.append(item)
             sub.show_all()
             self.model_menu = sub
+        finally:
+            self._suppress -= 1
+
+    def _build_mode_menu(self) -> None:
+        self._suppress += 1
+        try:
+            Gtk = self.Gtk  # GTK 只在 __init__ 的局部作用域导入，方法里必须走 self
+            sub = Gtk.Menu()
+            group: list = []  # pygobject 的 radio group 要传列表，不能传单个 widget
+            for key, label in MODES:
+                item = Gtk.RadioMenuItem.new_with_label(group, label)
+                group.append(item)
+                item.connect("activate", self._on_mode_activate, key)
+                self.mode_items[key] = item
+                sub.append(item)
+            sub.show_all()
+            self.mode_menu = sub
+        finally:
+            self._suppress -= 1
+
+    def _on_mode_activate(self, w, key: str) -> None:
+        if self._suppress:
+            return
+        # radio 取消选中时也会触发 activate，只处理真正被选中的那次
+        if not w.get_active():
+            return
+        if self.daemon.listen_mode != key:
+            self.daemon.set_listen_mode(key)
+
+    def _on_mute(self, w) -> None:
+        if self._suppress:
+            return
+        self.daemon.set_mute(bool(w.get_active()))
+
+    def _refresh_mode(self) -> None:
+        self._suppress += 1
+        try:
+            cur = self.daemon.listen_mode
+            for key, item in self.mode_items.items():
+                if item.get_active() != (key == cur):
+                    item.set_active(key == cur)
+            # 勾选框反映的是**手动**静音，不是闸门的自动闭麦——用户点的是那个
+            manual = bool(getattr(self.daemon, "_manual_mute", False))
+            if self.mute_item.get_active() != manual:
+                self.mute_item.set_active(manual)
         finally:
             self._suppress -= 1
 
@@ -365,8 +489,29 @@ class Tray:
 
     # ---------- 主循环 ----------
 
+    # ---------- 定时盯梢 ----------
+
+    POLL_MS = 700
+
+    def _tick(self) -> bool:
+        """有些状态变化不会走 on_state_change：闸门自动闭麦、听写静默超时收尾，
+        都发生在音频线程里，daemon 不会为它们广播状态。不盯着的话，顶栏会停在
+        「正在听」而实际上早就闭麦了——显示比没有显示更坏。
+
+        只在常开模式下真正刷新，按键模式一分钱不花。
+        """
+        try:
+            if self.daemon.listen_mode != "off":
+                vis = self.visual_state(self.daemon.state.value)
+                if vis != self._last_visual:
+                    self._apply(self.daemon.state.value)
+        except Exception:
+            log.debug("托盘定时刷新出错", exc_info=True)
+        return True  # 继续定时
+
     def run(self) -> None:
         self._apply(self.daemon.state.value)
+        self.GLib.timeout_add(self.POLL_MS, self._tick)
         self.Gtk.main()
 
     def quit(self) -> None:

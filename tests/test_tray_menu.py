@@ -83,12 +83,28 @@ class FakeAboutDialog(FakeWidget):
         raise AttributeError(name)
 
 
+class FakeIconTheme:
+    """假图标主题。默认「什么图标都有」，个别用例会换成缺图标的版本——
+    图标名在主题里不存在时顶栏会一片空白，那是又一个静默失效。"""
+
+    has = True
+
+    @classmethod
+    def get_default(cls):
+        return cls()
+
+    def has_icon(self, name):
+        return self.has
+
+
 class FakeGtk:
     Menu = FakeWidget
     MenuItem = FakeWidget
+    CheckMenuItem = FakeWidget
     SeparatorMenuItem = FakeWidget
     RadioMenuItem = FakeRadio
     AboutDialog = FakeAboutDialog
+    IconTheme = FakeIconTheme
     License = types.SimpleNamespace(MIT_X11="mit")
 
     @staticmethod
@@ -121,13 +137,40 @@ class FakeIndicator(FakeWidget):
         pass
 
 
+def _fresh_tray(monkeypatch):
+    """不走 fixture 再造一个托盘，用于验「构建过程本身有没有副作用」。"""
+    return _make_tray(monkeypatch)
+
+
+def _make_tray(monkeypatch):
+    fake_gi = types.ModuleType("gi")
+    fake_gi.require_version = lambda *a, **k: None
+    repo = types.ModuleType("gi.repository")
+    repo.Gtk = FakeGtk
+    repo.GLib = types.SimpleNamespace(idle_add=lambda fn, *a: fn(*a),
+                                      timeout_add=lambda ms, fn, *a: 1)
+    repo.AyatanaAppIndicator3 = types.SimpleNamespace(
+        Indicator=FakeIndicator,
+        IndicatorCategory=types.SimpleNamespace(APPLICATION_STATUS=1),
+        IndicatorStatus=types.SimpleNamespace(ACTIVE=1))
+    monkeypatch.setitem(sys.modules, "gi", fake_gi)
+    monkeypatch.setitem(sys.modules, "gi.repository", repo)
+
+    from myna import tray as tray_mod
+    from myna.daemon import Daemon
+
+    d = Daemon(Config())
+    return tray_mod.Tray(d), d
+
+
 @pytest.fixture
 def tray(monkeypatch):
     fake_gi = types.ModuleType("gi")
     fake_gi.require_version = lambda *a, **k: None
     repo = types.ModuleType("gi.repository")
     repo.Gtk = FakeGtk
-    repo.GLib = types.SimpleNamespace(idle_add=lambda fn, *a: fn(*a))
+    repo.GLib = types.SimpleNamespace(idle_add=lambda fn, *a: fn(*a),
+                                      timeout_add=lambda ms, fn, *a: 1)
     repo.AyatanaAppIndicator3 = types.SimpleNamespace(
         Indicator=FakeIndicator,
         IndicatorCategory=types.SimpleNamespace(APPLICATION_STATUS=1),
@@ -204,7 +247,8 @@ def test_startup_does_not_self_trigger(monkeypatch, tmp_path):
     fake_gi.require_version = lambda *a, **k: None
     repo = types.ModuleType("gi.repository")
     repo.Gtk = FakeGtk
-    repo.GLib = types.SimpleNamespace(idle_add=lambda fn, *a: fn(*a))
+    repo.GLib = types.SimpleNamespace(idle_add=lambda fn, *a: fn(*a),
+                                      timeout_add=lambda ms, fn, *a: 1)
     repo.AyatanaAppIndicator3 = types.SimpleNamespace(
         Indicator=FakeIndicator,
         IndicatorCategory=types.SimpleNamespace(APPLICATION_STATUS=1),
@@ -236,7 +280,8 @@ def test_user_click_still_works_after_suppression(monkeypatch, tmp_path):
     fake_gi.require_version = lambda *a, **k: None
     repo = types.ModuleType("gi.repository")
     repo.Gtk = FakeGtk
-    repo.GLib = types.SimpleNamespace(idle_add=lambda fn, *a: fn(*a))
+    repo.GLib = types.SimpleNamespace(idle_add=lambda fn, *a: fn(*a),
+                                      timeout_add=lambda ms, fn, *a: 1)
     repo.AyatanaAppIndicator3 = types.SimpleNamespace(
         Indicator=FakeIndicator,
         IndicatorCategory=types.SimpleNamespace(APPLICATION_STATUS=1),
@@ -376,3 +421,155 @@ def test_menu_label_marks_undownloaded(monkeypatch):
     t = tray_mod.Tray(Daemon(Config()))
     assert t._model_label("large-v3") == "large-v3"
     assert "需下载" in t._model_label("tiny")
+
+
+# ---------- 常开模式的图标与菜单（M5） ----------
+
+
+class FakeListener:
+    def __init__(self, mode="talk", dictating=False, muted=False):
+        from myna.listen import Mode
+
+        self.mode = Mode(mode)
+        self.dictating = dictating
+        self.muted = muted
+        self.queue_depth = 0
+
+    def set_manual_mute(self, on):
+        self.muted = on
+
+
+def test_every_state_has_its_own_icon():
+    """六种状态六个图标。麦克风常开时必须在顶栏看得出来——这不是装饰，是隐私
+    红线：「一直在听」和「按了才听」在感受上是两件事。"""
+    from myna.tray import ICONS
+
+    keys = ("idle", "waiting", "listening", "muted", "transcribing")
+    assert len({ICONS[k] for k in keys}) == len(keys)
+
+
+def test_visual_state_maps_each_situation(tray):
+    t, d = tray
+    assert t.visual_state("idle") == "idle"
+    assert t.visual_state("recording") == "recording"
+    assert t.visual_state("transcribing") == "transcribing"
+
+    d.listener = FakeListener("wake", dictating=False)
+    assert t.visual_state("idle") == "waiting"
+
+    d.listener = FakeListener("wake", dictating=True)
+    assert t.visual_state("idle") == "listening"
+
+    d.listener = FakeListener("talk")
+    assert t.visual_state("idle") == "listening"
+
+
+def test_muted_beats_everything(tray):
+    """闭麦压过一切。麦克风被闸门关着时还显示「正在听」就是在骗人——用户会
+    对着一个不收音的麦克风说话。"""
+    t, d = tray
+    d.listener = FakeListener("talk", dictating=True, muted=True)
+    assert t.visual_state("idle") == "muted"
+
+
+def test_key_mode_recording_beats_listen_mode(tray):
+    """按键模式进行中的状态优先：那是用户此刻正按着的事。"""
+    t, d = tray
+    d.listener = FakeListener("wake")
+    assert t.visual_state("recording") == "recording"
+
+
+def test_badge_text_differs_per_state(tray):
+    """图标只有十几像素，光靠形状分辨「在等」和「在听」太吃力。"""
+    from myna.tray import BADGES
+
+    assert BADGES["waiting"] != BADGES["listening"]
+    assert BADGES["muted"] not in (BADGES["waiting"], BADGES["listening"])
+
+
+def test_icon_falls_back_when_theme_lacks_it(tray, monkeypatch):
+    """缺图标的表现是顶栏一片空白——又一个静默失效，而用户只会觉得
+    「图标没了」，不会想到是主题缺了某个 symbolic。"""
+    from myna.tray import ICON_FALLBACK
+
+    t, _ = tray
+    monkeypatch.setattr(FakeIconTheme, "has", False)
+    assert t._icon("waiting") == ICON_FALLBACK
+    monkeypatch.setattr(FakeIconTheme, "has", True)
+    assert t._icon("waiting") != ICON_FALLBACK
+
+
+def test_mode_menu_reflects_current_mode(tray):
+    t, d = tray
+    d.listener = FakeListener("talk")
+    t._refresh_mode()
+    assert t.mode_items["talk"].get_active()
+    assert not t.mode_items["off"].get_active()
+
+
+def test_clicking_a_mode_switches(tray, monkeypatch):
+    t, d = tray
+    called = []
+    monkeypatch.setattr(d, "set_listen_mode", lambda m: called.append(m))
+    t.mode_items["wake"].set_active(True)
+    t.mode_items["wake"].emit("activate")
+    assert called == ["wake"]
+
+
+def test_mode_item_ignores_deselect(tray, monkeypatch):
+    """radio 取消选中时也会触发 activate，那不是用户在选它。"""
+    t, d = tray
+    called = []
+    monkeypatch.setattr(d, "set_listen_mode", lambda m: called.append(m))
+    t.mode_items["wake"].set_active(False)
+    t.mode_items["wake"].emit("activate")
+    assert called == []
+
+
+def test_building_the_menu_does_not_switch_modes(monkeypatch, tmp_path):
+    """构建/刷新菜单时 set_active 会触发 activate，那不是用户点的。不屏蔽的话
+    每次启动都会「自己点自己」——模型菜单上就栽过这一次。"""
+    t, d = _fresh_tray(monkeypatch)
+    called = []
+    monkeypatch.setattr(d, "set_listen_mode", lambda m: called.append(m))
+    t._refresh_mode()
+    assert called == []
+
+
+def test_mute_checkbox_tracks_manual_mute_only(tray):
+    """勾选框反映的是**手动**静音。闸门的自动闭麦不该把勾打上——那会让用户
+    以为是自己勾的，然后怎么点都取消不掉。"""
+    t, d = tray
+    d.listener = FakeListener("talk", muted=True)   # 自动闭麦中
+    d._manual_mute = False
+    t._refresh_mode()
+    assert not t.mute_item.get_active()
+
+    d.set_mute(True)
+    t._refresh_mode()
+    assert t.mute_item.get_active()
+
+
+def test_tick_repaints_only_when_the_look_changed(tray, monkeypatch):
+    """闸门自动闭麦、听写静默超时都发生在音频线程里，daemon 不会为它们广播
+    状态。不盯着的话顶栏会停在「正在听」而实际早已闭麦——显示比没有显示更坏。"""
+    t, d = tray
+    d.listener = FakeListener("talk")
+    painted = []
+    monkeypatch.setattr(t, "_apply", lambda s: painted.append(s))
+
+    t._last_visual = "listening"
+    t._tick()
+    assert painted == []            # 没变化就不重绘
+
+    d.listener.muted = True
+    t._tick()
+    assert painted                  # 闸门关了，要重绘
+
+
+def test_tick_is_free_in_key_mode(tray, monkeypatch):
+    t, d = tray
+    d.listener = None
+    monkeypatch.setattr(t, "_apply", lambda s: (_ for _ in ()).throw(
+        AssertionError("按键模式不该重绘")))
+    assert t._tick() is True
