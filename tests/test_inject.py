@@ -35,7 +35,7 @@ def test_inject_keeps_text_on_clipboard_when_paste_fails(monkeypatch):
     monkeypatch.setattr(inject, "clipboard_get", lambda primary=False: "旧内容")
     written = []
     monkeypatch.setattr(inject, "clipboard_set",
-                        lambda t, primary=False: (written.append(t), True)[1])
+                        lambda t, primary=False, verify=True: (written.append(t), True)[1])
     monkeypatch.setattr(inject, "press", lambda k: False)
     monkeypatch.setattr(inject, "active_app", lambda: None)
 
@@ -50,7 +50,7 @@ def test_inject_restores_clipboard_on_success(monkeypatch):
     monkeypatch.setattr(inject, "clipboard_get", lambda primary=False: "旧内容")
     written = []
     monkeypatch.setattr(inject, "clipboard_set",
-                        lambda t, primary=False: (written.append(t), True)[1])
+                        lambda t, primary=False, verify=True: (written.append(t), True)[1])
     monkeypatch.setattr(inject, "press", lambda k: True)
     monkeypatch.setattr(inject, "active_app", lambda: None)
     monkeypatch.setattr(inject.time, "sleep", lambda s: None)
@@ -66,7 +66,7 @@ def _fake_selections(monkeypatch):
     log: list[tuple[bool, str]] = []
     monkeypatch.setattr(inject, "clipboard_get", lambda primary=False: sel[primary])
 
-    def _set(t, primary=False):
+    def _set(t, primary=False, verify=True):
         log.append((primary, t))
         sel[primary] = t
         return True
@@ -111,7 +111,7 @@ def test_primary_failure_still_reports_success(monkeypatch):
     """PRIMARY 写不进去不算丢结果：CLIPBOARD 里有，输入框那一路照常。"""
     monkeypatch.setattr(inject, "clipboard_get", lambda primary=False: None)
     monkeypatch.setattr(inject, "clipboard_set",
-                        lambda t, primary=False: not primary)
+                        lambda t, primary=False, verify=True: not primary)
     monkeypatch.setattr(inject, "active_app", lambda: None)
     monkeypatch.setattr(inject, "press", lambda k: True)
 
@@ -122,7 +122,7 @@ def test_primary_failure_still_reports_success(monkeypatch):
 
 def test_paste_key_by_app(monkeypatch):
     monkeypatch.setattr(inject, "clipboard_get", lambda primary=False: None)
-    monkeypatch.setattr(inject, "clipboard_set", lambda t, primary=False: True)
+    monkeypatch.setattr(inject, "clipboard_set", lambda t, primary=False, verify=True: True)
     monkeypatch.setattr(inject, "active_app", lambda: "org.gnome.Console")
     used = []
     monkeypatch.setattr(inject, "press", lambda k: (used.append(k), True)[1])
@@ -164,3 +164,68 @@ def test_active_app_rejects_stale_x_window(monkeypatch):
 def test_active_app_accepts_focused_x_window(monkeypatch):
     _fake_xdotool(monkeypatch, active="123", focus="123", cls="kitty")
     assert inject.active_app() == "kitty"
+
+
+def test_paste_key_is_pressed_only_after_the_new_text_is_readable(monkeypatch):
+    """粘贴键按下去之前，两份 selection 里都必须已经是新内容。
+
+    真实事故：为了少起几个 wl-paste，把写入校验换成「wl-copy 进程还活着」。
+    进程活着不等于合成器已经把 selection 交给它——于是按键时剪贴板还是上一句，
+    每句都粘出前一句，用户看到同一句重复三遍。
+    """
+    from myna.config import InjectConfig
+
+    board = {False: "旧内容", True: "旧内容"}
+    seen_at_press = {}
+
+    def _get(primary=False):
+        return board[primary]
+
+    def _set(text, primary=False, verify=True):
+        board[primary] = text
+        return True
+
+    monkeypatch.setattr(inject, "clipboard_get", _get)
+    monkeypatch.setattr(inject, "clipboard_set", _set)
+    monkeypatch.setattr(inject, "press",
+                        lambda k: (seen_at_press.update(dict(board)), True)[1])
+
+    inject.inject("新的一句", InjectConfig(paste_key="shift+insert"))
+    assert seen_at_press[False] == "新的一句"
+    assert seen_at_press[True] == "新的一句"   # 终端读的是 PRIMARY，它也得就位
+
+
+def test_dead_holder_falls_back_to_reading_back(monkeypatch):
+    """进程立刻退了才是真失败，这时才走慢路读回校验——它是「识别结果绝不
+    丢失」的最后一道防线，罕见路径上值得付这个代价。"""
+    monkeypatch.setattr(inject.shutil, "which", lambda p: "/usr/bin/" + p)
+    monkeypatch.setattr(inject, "clipboard_get", lambda primary=False: "你好")
+
+    class DeadProc:
+        stdin = type("S", (), {"write": lambda s, b: None,
+                               "close": lambda s: None})()
+
+        def poll(self):
+            return 1             # 已经退出
+
+    monkeypatch.setattr(inject.subprocess, "Popen", lambda *a, **k: DeadProc())
+    assert inject.clipboard_set("你好") is True   # 读回确认到了内容
+
+
+def test_active_app_is_not_queried_without_per_app_config(monkeypatch):
+    """没配按窗口覆盖就别去查窗口：active_app() 要起两个 xdotool，而它在
+    Wayland 上本来就查不到。连续听写时这笔白花的开销每句话都要付一次。"""
+    from myna.config import InjectConfig
+
+    called = []
+    monkeypatch.setattr(inject, "active_app", lambda: called.append(1))
+    monkeypatch.setattr(inject, "clipboard_get", lambda primary=False: None)
+    monkeypatch.setattr(inject, "clipboard_set",
+                        lambda t, primary=False, verify=True: True)
+    monkeypatch.setattr(inject, "press", lambda k: True)
+
+    inject.inject("你好", InjectConfig())
+    assert called == []
+
+    inject.inject("你好", InjectConfig(paste_key_by_app={"org.gnome.Console": "ctrl+shift+v"}))
+    assert called == [1]

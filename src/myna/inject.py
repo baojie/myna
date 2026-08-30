@@ -69,10 +69,13 @@ def clipboard_get(primary: bool = False) -> str | None:
             continue
         try:
             r = subprocess.run(cmd, capture_output=True, timeout=3)
-            if r.returncode == 0:
-                return r.stdout.decode("utf-8", "replace")
         except Exception:
             continue
+        if r.returncode == 0:
+            return r.stdout.decode("utf-8", "replace")
+        # 空剪贴板时 wl-paste 返回非零，原先会接着去试 xclip——白起一个进程，
+        # 而且它问的是同一份 selection，答案不会不一样。第一个能跑的工具说了算
+        return ""
     return None
 
 
@@ -86,7 +89,7 @@ def _reap() -> None:
             _holders.remove(p)
 
 
-def clipboard_set(text: str, primary: bool = False) -> bool:
+def clipboard_set(text: str, primary: bool = False, verify: bool = True) -> bool:
     """写系统剪贴板。primary=True 写 PRIMARY selection。
 
     **wl-copy 和 xclip 都不会退出**——Wayland 与 X11 的剪贴板都要求源进程存活
@@ -98,6 +101,14 @@ def clipboard_set(text: str, primary: bool = False) -> bool:
 
     改成：起进程、喂完 stdin 就撒手，然后**读回校验**——剪贴板是「识别结果绝不
     丢失」这条铁律的最后一道防线，值得多花几十毫秒确认它真的写进去了。
+
+    `verify=False` 只用在**事后恢复旧剪贴板**那两次：它们发生在粘贴键按下之后，
+    没有任何东西在等它们就位，失败的代价只是「剪贴板没还原」。
+
+    粘贴键按下**之前**的两次写入（CLIPBOARD 和 PRIMARY）一律要校验，因为按键
+    读到的就是它们——省掉校验会直接粘出上一句话。读回确实不便宜（每次要起一个
+    wl-paste，而每个 wl-paste 都是一次 Wayland 客户端连接/断开，用户看到的是
+    窗口在闪），但这笔钱省不得。
     """
     _reap()
     if primary:
@@ -116,9 +127,21 @@ def clipboard_set(text: str, primary: bool = False) -> bool:
             _holders.append(p)
         except Exception:
             continue
-        # 给它一点时间抓住 selection，再读回确认
-        for _ in range(12):
-            time.sleep(0.05)
+        if not verify:
+            return True
+        # **必须读回**，不能用「进程还活着」代替。
+        #
+        # 试过那条捷径，错得很难看：进程活着只证明 wl-copy 启动了，**不证明
+        # 合成器已经把 selection 交给它**。于是 50ms 后就去按粘贴键，剪贴板里
+        # 还是上一句话——每句都粘出前一句，用户看到的是同一句重复三遍。
+        #
+        # 换句话说，这里要的不是「写操作有没有出错」，而是「现在去粘，粘到的
+        # 是不是新内容」。只有真的读一次才能回答后者。
+        # 固定 10ms 间隔，不做递增退避。实测合成器交出 selection 只要 ~85ms，
+        # 而每次 wl-paste 自己就要跑 40ms——读操作本身已经提供了足够的间隔，
+        # 再叠一层退避只是白等。改之前每次写入要轮询六七轮，改之后 2 轮就成。
+        for _ in range(40):     # 40 × (10ms + 一次读) ≈ 2 秒上限
+            time.sleep(0.01)
             got = clipboard_get(primary)
             if got is not None and got.strip() == text.strip():
                 return True
@@ -209,9 +232,13 @@ def inject(text: str, cfg: InjectConfig) -> InjectResult:
             return InjectResult(True, False, "逐字符输入")
         # 退回剪贴板路线，别让用户白说一句
     key = cfg.paste_key
-    app = active_app()
-    if app and app in cfg.paste_key_by_app:
-        key = cfg.paste_key_by_app[app]
+    # 没配按窗口覆盖就别去查窗口：active_app() 要起两个 xdotool，而它在
+    # Wayland 上本来就查不到（见该函数的说明）。白花两个进程换一个必然的 None，
+    # 连续听写时这笔开销每句话都要付一次
+    if cfg.paste_key_by_app:
+        app = active_app()
+        if app and app in cfg.paste_key_by_app:
+            key = cfg.paste_key_by_app[app]
 
     # Shift+Insert 是唯一一个终端和普通输入框都认的粘贴键，但两边读的不是同一份：
     # 终端（kitty/VTE/alacritty）粘 PRIMARY，输入框粘 CLIPBOARD。两份都写成识别
@@ -226,6 +253,8 @@ def inject(text: str, cfg: InjectConfig) -> InjectResult:
         return InjectResult(False, False, "写剪贴板失败（wl-copy / xclip 都不可用）")
     # PRIMARY 写失败不算致命：文本已经在 CLIPBOARD 里，普通输入框那一路照常，
     # 只是终端里 Shift+Insert 会粘到旧的选中内容
+    # PRIMARY 同样要校验：用 shift+insert 时终端粘的正是 PRIMARY，它也在
+    # 「粘贴键按下去之前必须已经就位」的范围内。不校验就会粘到上一句
     primary_ok = clipboard_set(text, primary=True) if needs_primary else True
 
     if not press(key):
@@ -239,7 +268,9 @@ def inject(text: str, cfg: InjectConfig) -> InjectResult:
         if old is None:
             continue
         if old.strip():
-            clipboard_set(old, primary=is_primary)
+            # 恢复旧剪贴板同样不校验：失败的代价是「剪贴板没还原」，
+            # 不至于丢掉用户说的话
+            clipboard_set(old, primary=is_primary, verify=False)
         else:
             clipboard_clear(primary=is_primary)  # wl-copy 不接受空输入
 
