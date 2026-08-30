@@ -115,3 +115,41 @@ def test_localized_event_line_would_not_match_english_keyword():
     """把那次实测的中文输出留在测试里，免得以后有人把 LC_ALL 去掉。"""
     localized = '事件“新”于 信宿-输入 #4000'
     assert "sink-input" not in localized
+
+
+def _count_subscribe() -> int:
+    import subprocess
+    r = subprocess.run(["pgrep", "-fc", "pactl subscribe"],
+                       capture_output=True, text=True)
+    return int(r.stdout.strip() or 0)
+
+
+def test_start_then_immediate_stop_leaks_no_process():
+    """start() 立刻 stop()：子进程一个都不能剩下。
+
+    这不是洁癖。start() 立刻返回、真正的 Popen 发生在监听线程里，若 stop()
+    恰好赶在 Popen 之前跑完，原先的写法会把进程创建出来又立刻退出循环，那个
+    `pactl subscribe` 就永远留在系统里。而 PipeWire 的 pulse 层有客户端连接数
+    上限——泄漏几十个之后**整台机器的麦克风都打不开了**（实测 57 个就到顶，
+    ffmpeg 报 Resource temporarily unavailable），myna 自己也录不了音。
+    快速开关几次常开模式就能触发，跑一遍单测更是每次都中。
+    """
+    import shutil
+    import time
+
+    if not shutil.which("pactl") or not shutil.which("pgrep"):
+        return  # 没有 pactl 的机器上这条无从验起，但也不会泄漏
+
+    before = _count_subscribe()
+    for _ in range(5):
+        g = Gate(GateConfig())
+        g.start()
+        g.stop()
+    time.sleep(0.5)   # 给 terminate 一点落地时间
+    assert _count_subscribe() <= before
+
+
+def test_stop_is_idempotent():
+    g = Gate(GateConfig())
+    g.stop()
+    g.stop()          # 没 start 过也不能炸

@@ -54,6 +54,8 @@ def playing_streams(payload: str, only_apps=()) -> list[str]:
         items = json.loads(payload or "[]")
     except Exception:
         return []
+    from .notify import SELF_TAG
+
     out = []
     for it in items if isinstance(items, list) else []:
         if not isinstance(it, dict) or it.get("corked"):
@@ -61,6 +63,10 @@ def playing_streams(payload: str, only_apps=()) -> list[str]:
         props = it.get("properties") or {}
         name = str(props.get("application.name")
                    or props.get("application.process.binary") or "?")
+        # 我们自己放的提示音不算「机器在说话」。不排掉的话，唤醒提示音会把
+        # 唤醒后的第一个字闭掉——刚喊完唤醒词正是要开口的时候
+        if SELF_TAG in name:
+            continue
         if only_apps:
             hay = " ".join(str(props.get(k, "")) for k in (
                 "application.name", "application.process.binary",
@@ -69,6 +75,19 @@ def playing_streams(payload: str, only_apps=()) -> list[str]:
                 continue
         out.append(name)
     return out
+
+
+def _reap(proc) -> None:
+    """确保子进程真的死了并被回收。留一个僵尸也是泄漏。"""
+    try:
+        proc.terminate()
+        proc.wait(timeout=2)
+    except Exception:
+        try:
+            proc.kill()
+            proc.wait(timeout=1)
+        except Exception:
+            pass
 
 
 class Gate:
@@ -137,7 +156,9 @@ class Gate:
 
     def stop(self) -> None:
         self._stop.set()
-        proc, self._proc = self._proc, None
+        # terminate 只为把线程从阻塞的 readline() 里叫醒，真正的回收在 _run 的
+        # finally 里——那是唯一一处能保证「无论走哪条路都收干净」的地方
+        proc = self._proc
         if proc is not None:
             try:
                 proc.terminate()
@@ -168,28 +189,52 @@ class Gate:
             self._quiet_since = 0.0
 
     def _run(self) -> None:
-        self._refresh()  # 先取一次当前状态，别等第一个事件
-        try:
-            self._proc = subprocess.Popen(
-                ["pactl", "subscribe"], stdout=subprocess.PIPE,
-                stderr=subprocess.DEVNULL, env=_pactl_env(), text=True,
-                bufsize=1)
-        except Exception as e:
-            log.warning("pactl subscribe 起不来，回声闸门退化为轮询：%s", e)
-            self._proc = None
+        """监听线程。**子进程的生死整个包在这个函数里**，用 finally 兜底。
 
-        last_poll = time.monotonic()
-        while not self._stop.is_set():
-            line = ""
-            if self._proc is not None and self._proc.stdout is not None:
-                line = self._proc.stdout.readline()
-                if not line:          # subscribe 挂了，退化为纯轮询
-                    self._proc = None
-            if "sink-input" in line:
-                self._refresh()
-            now = time.monotonic()
-            if now - last_poll >= self.POLL_SEC:
-                last_poll = now
-                self._refresh()
-            if self._proc is None and not self._stop.wait(0.3):
-                continue
+        原先 stop() 负责去 terminate，中间有个致命的竞态：start() 立刻返回，
+        真正的 Popen 发生在这个线程里；若 stop() 恰好在 Popen 之前跑完，它看到
+        的 _proc 还是 None，什么都没杀，而这里转头就把进程创建出来、然后因为
+        _stop 已置位立刻退出循环——那个 `pactl subscribe` 就永远留在系统里。
+
+        代价不是多一个闲置进程那么轻：PipeWire 的 pulse 层有客户端连接数上限，
+        泄漏几十个之后**整台机器的麦克风都打不开了**（too many client
+        application connections），myna 自己也录不了音。快速开关几次常开模式
+        就能触发，跑一遍单测更是每次都中。
+        """
+        proc = None
+        try:
+            self._refresh()  # 先取一次当前状态，别等第一个事件
+            if self._stop.is_set():
+                return
+            try:
+                proc = subprocess.Popen(
+                    ["pactl", "subscribe"], stdout=subprocess.PIPE,
+                    stderr=subprocess.DEVNULL, env=_pactl_env(), text=True,
+                    bufsize=1)
+            except Exception as e:
+                log.warning("pactl subscribe 起不来，回声闸门退化为轮询：%s", e)
+                proc = None
+            self._proc = proc
+            if self._stop.is_set():
+                return  # stop() 恰好在 Popen 前跑完；finally 会收掉这个进程
+
+            last_poll = time.monotonic()
+            while not self._stop.is_set():
+                line = ""
+                if proc is not None and proc.stdout is not None:
+                    line = proc.stdout.readline()
+                    if not line:      # subscribe 挂了，退化为纯轮询
+                        proc.wait(timeout=1)
+                        proc, self._proc = None, None
+                if "sink-input" in line:
+                    self._refresh()
+                now = time.monotonic()
+                if now - last_poll >= self.POLL_SEC:
+                    last_poll = now
+                    self._refresh()
+                if proc is None and not self._stop.wait(0.3):
+                    continue
+        finally:
+            self._proc = None
+            if proc is not None:
+                _reap(proc)
