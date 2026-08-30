@@ -180,6 +180,7 @@ class Daemon:
             "mode": self.listen_mode,
             "queue_depth": self.listener.queue_depth if self.listener else 0,
             "muted": self.muted,
+            "dictating": bool(self.listener and self.listener.dictating),
             "paste_key": self.cfg.inject.paste_key,
             "elapsed": round(self.recorder.elapsed, 1),
             "last_text": self._last_text,
@@ -265,13 +266,6 @@ class Daemon:
             mode = parse_mode(name)
         except ValueError as e:
             return {"ok": False, "error": str(e)}
-
-        if mode is Mode.WAKE:
-            # 唤醒词引擎还没实现。放行的话，麦克风会开着却什么也不做——
-            # 「一直在听但没有任何功能」是这套里最不能接受的一种状态
-            return {"ok": False, "mode": self.listen_mode,
-                    "error": "唤醒词模式尚未实现（见 ref/spec/listen-modes.md 的 M4），"
-                             "现在可用的是 talk"}
 
         with self.lock:
             if self.state is not State.IDLE:
@@ -520,6 +514,14 @@ class Daemon:
                 # 而屏幕上又没有任何痕迹可查
                 notify.error(f"按键 {action.key} 失败（ydotoold 在跑吗？）")
         if action.stop:
+            # 唤醒词模式下「停」的意思是回到等唤醒词，不是把麦克风关掉——
+            # 那是这个模式的常态，喊一声就能再回来。对话模式没有这个中间态，
+            # 「停」只能理解成彻底停下
+            if self.listener is not None and self.listener.mode_is_wake:
+                log.info("命令词：结束本次听写，回到等唤醒词")
+                notify.notify("👂 已收尾，等唤醒词")
+                self.listener.end_dictation()
+                return
             log.info("命令词：退出听写")
             notify.notify("🎤 已按终止词停止监听")
             # 不能在这里直接 set_listen_mode：本函数跑在 listen 的 worker 线程上，

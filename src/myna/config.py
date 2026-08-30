@@ -115,12 +115,22 @@ class ListenConfig:
 
     # off | wake（唤醒词）| talk（对话模式），daemon 启动时的默认模式
     mode: str = "off"
-    engine: str = "openwakeword"   # openwakeword | asr（唤醒词引擎，M4 才用上）
-    wake_words: list[str] = field(default_factory=list)
+    # 唤醒词引擎。asr = 把切出来的每段转写一遍在文本里找唤醒词，零新依赖、
+    # 任意中文词可用；openwakeword 是常驻声学模型，但内置词只有英文，尚未接入
+    engine: str = "asr"            # asr | openwakeword
+    wake_words: list[str] = field(default_factory=list)  # 留空即用 wake.DEFAULT_WORDS
     threshold: float = 0.5         # 唤醒词得分阈值
     # 终止词。留空即用 commands.DEFAULT_STOPS（停止听写 / 听写结束 / …）
     stop_words: list[str] = field(default_factory=list)
-    silence_ms: float = 3000       # 听写模式静音这么久就收尾（唤醒词模式用）
+    # 听写中静这么久就收尾，回到等唤醒词。
+    # 3 秒是不够的：人组织语言的停顿轻易超过三秒。实测就栽在这里——喊完唤醒词
+    # 停下想了想，它自己收尾了，等想好开口说正文时已经不在听写状态，那句话被
+    # 当成「没命中唤醒词」直接吞掉。收尾有降调提示音，就算等久一点也听得出来
+    silence_ms: float = 8000
+    # 提示音。留空即用内置的「叮」（开始）和「咔哒」（收尾）。
+    # 换的时候记住两条：音色要不同（光是高低变化听不出来），且都别超过一秒
+    cue_wake: str = ""
+    cue_done: str = ""
 
     # ---- 切段参数，对话模式的手感全在这几个数上 ----
     # Silero 判为语音的分数线。定在 0.35 而不是官方常用的 0.5：这是一个明确的

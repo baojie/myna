@@ -160,11 +160,14 @@ def test_mode_switch_refused_while_recording(d):
     assert not r["ok"] and "稍后" in r["error"]
 
 
-def test_wake_mode_refused_until_implemented(d):
-    """唤醒词引擎还没有。放行等于麦克风开着却什么也不做——最不该有的状态。"""
+def test_wake_mode_starts_in_waiting_state(d, monkeypatch):
+    """唤醒词模式进去时是「在等唤醒词」，不是「在听写」——否则喊一声才开始听
+    这个前提就没了。"""
+    monkeypatch.setattr("myna.gate.Gate", lambda cfg: FakeGate())
     r = d.set_listen_mode("wake")
-    assert not r["ok"] and "尚未实现" in r["error"]
-    assert d.listen_mode == "off"
+    assert r["ok"] and d.listen_mode == "wake"
+    assert d.listener.dictating is False
+    assert d.status()["dictating"] is False
 
 
 def test_restart_after_stop_still_works(listener, monkeypatch):
@@ -363,3 +366,115 @@ def test_mute_works_before_any_listening_started(d):
     assert d.muted
     d.set_mute(False)
     assert not d.muted
+
+
+# ---------- 唤醒词模式（M4） ----------
+
+
+def _wake_listener(listener, monkeypatch, texts):
+    """让 listener 进唤醒词模式，转写结果按 texts 依次返回。"""
+    monkeypatch.setattr("myna.vad.load", lambda **kw: FakeVad([0.9] * 32 + [0.0] * 40))
+    monkeypatch.setattr("myna.gate.Gate", lambda cfg: FakeGate())
+    monkeypatch.setattr(listen_mod.notify, "cue", lambda kind: None)
+    seq = list(texts)
+    listener.transcriber.transcribe = lambda wav: seq.pop(0) if seq else ""
+    listener.set_mode(Mode.WAKE)
+    return listener
+
+
+def _say(listener, frames=72):
+    frame = b"\x01\x00" * 512
+    for _ in range(frames):
+        listener.fake_stream.push(frame)
+
+
+def test_speech_before_the_wake_word_never_reaches_the_screen(listener, monkeypatch):
+    """等唤醒词时听到的话只用来比对，绝不上屏。这是「喊一声才开始听」的全部
+    意义所在——做不到的话，唤醒词模式和对话模式就没区别了。"""
+    _wake_listener(listener, monkeypatch, ["今天天气很好"])
+    _say(listener)
+    listener.set_mode(Mode.OFF)
+    assert listener.delivered == []
+    assert not listener.dictating
+
+
+def test_wake_word_starts_dictation(listener, monkeypatch):
+    _wake_listener(listener, monkeypatch, ["小八"])
+    _say(listener)
+    listener.set_mode(Mode.OFF)
+    assert listener.delivered == []      # 光喊唤醒词没有正文，不上屏
+    # dictating 在 teardown 时会被清掉，所以这里验的是它确实被唤醒过：
+    # 唤醒后紧接着的那段才会上屏，见下一个用例
+
+
+def test_text_after_the_wake_word_is_dictated(listener, monkeypatch):
+    """「小八，帮我写封邮件」——唤醒词后面那半句就是正文，不能扔。"""
+    _wake_listener(listener, monkeypatch, ["小八，帮我写封邮件"])
+    _say(listener)
+    listener.set_mode(Mode.OFF)
+    assert [raw for raw, _ in listener.delivered] == ["帮我写封邮件"]
+    assert listener.delivered[0][1]["trigger"] == "wake"
+
+
+def test_speech_right_after_the_wake_word_is_not_swallowed(listener, monkeypatch):
+    """喊完唤醒词紧接着就说：第二段入队时 worker 还没转写完唤醒词那段，
+    钉住的 dictating 仍是假。若只看钉住的那个，这句话就被当成没唤醒而吞掉。"""
+    _wake_listener(listener, monkeypatch, ["小八", "帮我写封邮件"])
+    listener._vad.scores = ([0.9] * 32 + [0.0] * 40) * 2
+    _say(listener)                      # 第一段：唤醒词
+    _say(listener)                      # 第二段：紧跟着的正文
+    listener.set_mode(Mode.OFF)
+    assert [raw for raw, _ in listener.delivered] == ["帮我写封邮件"]
+
+
+def test_dictation_times_out_back_to_waiting(listener, monkeypatch):
+    """听写中静了太久就收尾，回到等唤醒词——否则「喊一声才开始听」就没意义了。"""
+    _wake_listener(listener, monkeypatch, [])
+    monkeypatch.setattr(listener, "_notify_change", lambda: None)
+    listener._dictating = True
+    listener._last_voice = time.monotonic() - 999
+    listener._check_dictation_timeout()
+    assert not listener.dictating
+
+
+def test_dictation_does_not_time_out_while_still_talking(listener, monkeypatch):
+    _wake_listener(listener, monkeypatch, [])
+    listener._dictating = True
+    listener._last_voice = time.monotonic()
+    listener._check_dictation_timeout()
+    assert listener.dictating
+
+
+def test_dictating_flag_is_pinned_at_enqueue_time(listener, monkeypatch):
+    """dictating 要在入队时钉住：转写完成时状态可能已经变了（听写刚好超时
+    收尾），那这段话就会被错误地扔掉。"""
+    _wake_listener(listener, monkeypatch, ["帮我写封邮件"])
+    listener._dictating = True
+    listener._last_voice = time.monotonic()
+    _say(listener)
+    listener._dictating = False          # 转写还没跑完就超时收尾了
+    listener.set_mode(Mode.OFF)
+    assert [raw for raw, _ in listener.delivered] == ["帮我写封邮件"]
+
+
+def test_stop_word_in_wake_mode_returns_to_waiting_not_off(dd, monkeypatch):
+    """唤醒词模式下「停」的意思是回到等唤醒词，不是把麦克风关掉——那是这个
+    模式的常态，喊一声就能再回来。对话模式没有这个中间态，「停」只能是彻底停。"""
+    monkeypatch.setattr("myna.vad.load", lambda **kw: FakeVad([]))
+    monkeypatch.setattr("myna.gate.Gate", lambda cfg: FakeGate())
+    monkeypatch.setattr(listen_mod.notify, "cue", lambda kind: None)
+    monkeypatch.setattr(listen_mod, "AudioStream", FakeStream)
+    dd.set_listen_mode("wake")
+    dd.listener._dictating = True
+
+    dd.deliver_text("听写结束。", mode="wake")
+    assert dd.listen_mode == "wake"          # 模式没关
+    assert dd.listener.dictating is False    # 但回到了等唤醒词
+
+
+def test_dictation_silence_default_leaves_room_to_think():
+    """3 秒不够：人组织语言的停顿轻易超过三秒，收得太早，用户想好开口时它已经
+    不听了，那句话会被当成「没命中唤醒词」直接吞掉——实测栽过。"""
+    from myna.config import Config as C
+
+    assert C().listen.silence_ms >= 8000

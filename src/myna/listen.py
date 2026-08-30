@@ -76,7 +76,7 @@ class Listener:
         # 队列里存 (模式, 段)：模式必须在**入队时**钉住。转写完成时再去读
         # self.mode 已经晚了——那会儿用户可能已经关掉常开模式，于是 talk
         # 模式录下的段被记成 off，日后翻历史调阈值就查无对证
-        self._q: "queue.Queue[tuple[str, Segment] | None]" = queue.Queue()
+        self._q: "queue.Queue[tuple[str, bool, Segment] | None]" = queue.Queue()
         self._worker: threading.Thread | None = None
         self._lock = threading.Lock()
         self._counter = 0
@@ -87,6 +87,12 @@ class Listener:
         self._quiet_peak = 0.0
         self._gate = None
         self._gated = False   # 闸门当前是否关着，用来只在翻转时做动作
+        self._wake = None
+        # 唤醒词模式下的子状态：等唤醒词（False）还是正在听写（True）。
+        # 它不是一个独立的 Mode——麦克风、切段、闸门这些在两种子状态下完全
+        # 一样，差别只在「转写出来的话是拿去比对唤醒词，还是直接上屏」
+        self._dictating = False
+        self._last_voice = 0.0   # 最后一次听到说话的时刻，用于听写超时收尾
 
     # ---------- 对外 ----------
 
@@ -97,6 +103,23 @@ class Listener:
     @property
     def queue_depth(self) -> int:
         return self._q.qsize()
+
+    @property
+    def mode_is_wake(self) -> bool:
+        return self.mode is Mode.WAKE
+
+    def end_dictation(self) -> None:
+        """结束本次听写，回到等唤醒词。终止词命中时用。"""
+        if not self._dictating:
+            return
+        self._dictating = False
+        notify.cue("done")
+        self._notify_change()
+
+    @property
+    def dictating(self) -> bool:
+        """唤醒词模式下是否正在听写（相对于「在等唤醒词」）。"""
+        return self._dictating
 
     @property
     def muted(self) -> bool:
@@ -144,6 +167,11 @@ class Listener:
         from . import gate as gate_mod
         from . import vad as vad_mod
 
+        from . import wake as wake_mod
+
+        notify.set_cues(self.cfg.listen.cue_wake, self.cfg.listen.cue_done)
+        self._wake = wake_mod.load(self.cfg)
+        self._dictating = False
         self._gate = gate_mod.Gate(self.cfg.listen.gate)
         self._gate.set_manual(self.manual_mute)
         self._gate.start()
@@ -174,7 +202,7 @@ class Listener:
         if self._seg is not None:
             tail = self._seg.flush()  # 攒着的半句不白扔
             if tail is not None:
-                self._q.put((was.value, tail))
+                self._q.put((was.value, self._dictating, tail))
         self._q.put(None)  # 毒丸：让 worker 干完手上的活再退
         w = self._worker
         self._worker = None
@@ -182,6 +210,8 @@ class Listener:
             w.join(timeout=30)
         self._seg = None
         self._vad = None
+        self._wake = None
+        self._dictating = False
         if self._gate is not None:
             self._gate.stop()
             self._gate = None
@@ -203,7 +233,7 @@ class Listener:
 
     def _on_frame(self, frame: bytes) -> None:
         seg, vad = self._seg, self._vad
-        if seg is None or vad is None or self.mode is not Mode.TALK:
+        if seg is None or vad is None or self.mode is Mode.OFF:
             return
 
         gate = self._gate
@@ -228,8 +258,14 @@ class Listener:
             return
         out = seg.feed(score, frame)
         self._note_quiet(score, emitted=out is not None)
+        if seg.speaking:
+            self._last_voice = time.monotonic()
+        elif self._dictating:
+            self._check_dictation_timeout()
         if out is not None:
-            self._q.put((self.mode.value, out))
+            # dictating 要在**入队时**钉住，理由同 mode：转写完成时状态可能
+            # 已经变了（听写刚好超时收尾），那这段话就会被错误地扔掉
+            self._q.put((self.mode.value, self._dictating, out))
 
     QUIET_REPORT_SEC = 15.0
 
@@ -267,26 +303,83 @@ class Listener:
             if item is None:
                 return
             try:
-                self._transcribe(*item)
+                self._handle(*item)
             except Exception:
                 log.exception("常开模式转写出错")
 
-    def _transcribe(self, mode: str, seg: Segment) -> None:
-        depth = self._q.qsize()
-        if depth >= 3:
-            # 模型跟不上说话速度。只告警不自动降档——静默换模型比慢更让人困惑
-            log.warning("转写队列积压 %d 段，模型跟不上，考虑换更快的档位", depth)
+    def _check_dictation_timeout(self) -> None:
+        """听写中静了太久就收尾，回到等唤醒词。
 
+        这是唤醒词模式和对话模式唯一的行为差别：对话模式你开着它就一直听，
+        唤醒词模式说完一段就该自己安静下来，否则「喊一声才开始听」这个前提
+        就没意义了。
+        """
+        ms = (time.monotonic() - self._last_voice) * 1000
+        if ms < self.cfg.listen.silence_ms:
+            return
+        self._dictating = False
+        log.info("听写超时（静默 %.0fms），回到等唤醒词", ms)
+        notify.cue("done")
+        notify.notify("👂 已收尾，等唤醒词")
+        self._notify_change()
+
+    def wake_hit(self) -> None:
+        """命中唤醒词，进入听写。"""
+        self._dictating = True
+        self._last_voice = time.monotonic()
+        log.info("唤醒词命中，开始听写")
+        # 提示音而不是通知气泡：人刚喊完唤醒词就要开口，等不了气泡弹出来
+        notify.cue("wake")
+        notify.notify("🎙 在听……")
+        self._notify_change()
+
+    def _handle(self, mode: str, dictating: bool, seg: Segment) -> None:
+        """一段音频的完整处置：转写 → 该上屏的上屏，该比对唤醒词的比对。
+
+        wav 的生命周期整个包在这里：转写要它，历史存档（save_audio）也要它，
+        所以只能等两件事都做完再删。
+        """
         self._counter += 1
         wav = runtime_dir() / f"seg-{self._counter}.wav"
         write_wav(seg.pcm, wav)
         try:
+            depth = self._q.qsize()
+            if depth >= 3:
+                # 模型跟不上说话速度。只告警不自动降档——静默换模型比慢更让人困惑
+                log.warning("转写队列积压 %d 段，模型跟不上，考虑换更快的档位", depth)
+
             t = time.monotonic()
             raw = self.transcriber.transcribe(wav)
             latency = time.monotonic() - t
-            log.info("[%s] 段 %.1fs（%s）识别 %.2fs：%r",
-                     mode, seg.duration, seg.reason, latency, raw)
-            self.deliver(raw, wav=wav, duration=seg.duration, latency=latency,
-                         mode=mode, trigger=seg.reason)
+            state = "听写" if dictating else "等唤醒词"
+            log.info("[%s/%s] 段 %.1fs（%s）识别 %.2fs：%r",
+                     mode, state, seg.duration, seg.reason, latency, raw)
+
+            # 入队时钉住的 dictating **或**此刻的 dictating，两者取或：
+            #   - 钉住的那个挡住「转写期间听写刚好超时收尾」——那段话已经说了，
+            #     不能因为收尾就扔掉；
+            #   - 此刻的那个挡住「喊完唤醒词紧接着就说」——第二段入队时 worker
+            #     还没转写完唤醒词那段，dictating 仍是假，那句就被当成没唤醒
+            #     而吞掉了。worker 是串行的，顺序有保证，所以这样取或是安全的。
+            if mode != Mode.WAKE.value or dictating or self._dictating:
+                self.deliver(raw, wav=wav, duration=seg.duration,
+                             latency=latency, mode=mode, trigger=seg.reason)
+                return
+
+            # 等唤醒词：这一段转写出来只为了看有没有喊到，不上屏
+            if not raw or self._wake is None:
+                return
+            hit, rest = self._wake.match(raw)
+            if not hit:
+                # 把听到的原文和在等的词一起打出来，一行就能看出是「没听见」
+                # 还是「听成了别的字」——后者只要把变体加进 wake_words 就好
+                log.info("没命中唤醒词：听到 %r，在等 %s",
+                         raw, " / ".join(self._wake.words))
+                return
+            self.wake_hit()
+            # 「小八，帮我写封邮件」——唤醒词后面那半句不能扔，它就是正文
+            if rest:
+                self.deliver(rest, wav=wav, duration=seg.duration,
+                             latency=latency, mode=mode, trigger="wake")
         finally:
             wav.unlink(missing_ok=True)

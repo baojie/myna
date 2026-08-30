@@ -118,7 +118,7 @@ def cmd_status(args) -> int:
              "state": "状态", "degraded": "已降级", "elapsed": "已录制(秒)",
              "last_text": "上次结果", "socket": "socket",
              "mode": "常开模式", "queue_depth": "待转写段数",
-             "muted": "闭麦中"}
+             "muted": "闭麦中", "dictating": "正在听写"}
     for k, v in resp.items():
         if k == "ok" or v in (None, ""):
             continue
