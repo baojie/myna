@@ -132,6 +132,12 @@ def cmd_daemon(args) -> int:
     return run(config_mod.load(args.config))
 
 
+def cmd_asr_server(args) -> int:
+    from .remote import serve
+
+    return serve(config_mod.load(args.config), args.host, args.port)
+
+
 def cmd_install(args) -> int:
     from . import install
 
@@ -336,6 +342,11 @@ def build_parser() -> argparse.ArgumentParser:
     sub = p.add_subparsers(dest="cmd", required=True)
 
     sub.add_parser("daemon", help="前台运行守护进程").set_defaults(func=cmd_daemon)
+    srv = sub.add_parser("asr-server", help="在本机常驻模型，给别的机器提供远程识别")
+    srv.add_argument("--host", default="127.0.0.1",
+                     help="监听地址（只绑内网或 Tailscale 地址，不做鉴权）")
+    srv.add_argument("--port", type=int, default=8131)
+    srv.set_defaults(func=cmd_asr_server)
     sub.add_parser("toggle", help="开始/停止录音（快捷键绑这个）").set_defaults(
         func=lambda a: _simple("toggle"))
     sub.add_parser("start", help="开始录音").set_defaults(func=lambda a: _simple("start"))

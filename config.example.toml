@@ -13,6 +13,8 @@ language = "zh"
 initial_prompt = "以下是简体中文的句子。"
 beam_size = 5
 vad_filter = true           # 滤掉静音段，减少 whisper 在无声处的幻听
+# 远程识别服务器（另一台机器上 `myna asr-server` 起的），按顺序试；非空时本机不加载模型
+# servers = ["http://gpu-box.lan:8131"]
 
 [audio]
 max_seconds = 120           # 录这么久还没停就自动收尾，防止忘关

@@ -120,11 +120,30 @@ class Transcriber:
                       compute_type=model.compute_type, degraded=False)
 
     def load(self) -> Loaded:
-        """加载配置指定的模型（幂等：已加载就直接用）。GPU 失败自动降级到 CPU。"""
+        """加载配置指定的模型（幂等：已加载就直接用）。GPU 失败自动降级到 CPU。
+
+        配了 [asr] servers 时不在本机加载，转写交给远程服务器（见 remote.py）。
+        """
         if self.loaded is not None:
+            return self.loaded
+        if self.cfg.asr.servers:
+            self.loaded = self._load_remote()
             return self.loaded
         self.loaded = self._load_named(self.cfg.asr.model)
         return self.loaded
+
+    def _load_remote(self) -> Loaded:
+        from .remote import RemoteAsr
+
+        a = self.cfg.asr
+        model = RemoteAsr(a.servers, connect_timeout=a.remote_connect_timeout,
+                          timeout=a.remote_timeout)
+        return Loaded(model=model, name="remote", device="remote",
+                      compute_type="", degraded=False)
+
+    @property
+    def is_remote(self) -> bool:
+        return self.loaded is not None and self.loaded.name == "remote"
 
     def switch(self, name: str) -> Loaded:
         """热切换模型。加载期间旧模型保持可用；失败则回滚，旧模型继续用。
@@ -132,6 +151,8 @@ class Transcriber:
         只替换 self.loaded 这一步在**新模型加载成功后**发生，所以正在转写的
         线程始终拿得到完整模型，不会出现加载到一半的引用。
         """
+        if self.cfg.asr.servers:
+            raise RuntimeError("远程识别模式下模型由服务器决定，本机不能切换")
         loaded = self._load_named(name)
         self.loaded = loaded
         return loaded
@@ -139,6 +160,8 @@ class Transcriber:
     def transcribe(self, wav: Path) -> str:
         a = self.cfg.asr
         loaded = self.load()
+        if loaded.name == "remote":
+            return loaded.model.transcribe(wav).strip()  # type: ignore[attr-defined]
         if is_qwen3(loaded.name):
             # Qwen3-ASR（ONNX 后端）的 transcribe 直接返回 str
             return loaded.model.transcribe(str(wav))

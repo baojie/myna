@@ -38,6 +38,12 @@ class AsrConfig:
     initial_prompt: str = "以下是简体中文的句子。"
     beam_size: int = 5
     vad_filter: bool = True
+    # 远程识别服务器（`myna asr-server` 起的），按顺序试，如
+    # ["http://gpu-box.lan:8131", "http://100.64.0.10:8131"]。
+    # 非空时本机不加载模型，上面的 model/device 只对服务端有意义
+    servers: list[str] = field(default_factory=list)
+    remote_connect_timeout: float = 2.0
+    remote_timeout: float = 60.0
 
 
 @dataclass

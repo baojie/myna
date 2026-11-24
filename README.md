@@ -235,6 +235,25 @@ GPU 不可用时会自动降级到 `[asr] fallback_model`（默认 `small`），
 
 最常改的是 `[hotwords]` —— 把反复听错的人名、术语强制改回来。
 
+### 远程识别：模型放在别的机器上
+
+本机内存小、没有 GPU 时，可以让一台 GPU 机器常驻模型，本机只录音。
+
+服务端（GPU 机器上，模型照常由 `[asr] model` 决定）：
+
+```bash
+myna asr-server --host <内网或 Tailscale 地址> --port 8131
+```
+
+客户端 `~/.config/myna/config.toml`：
+
+```toml
+[asr]
+servers = ["http://gpu-box.lan:8131", "http://100.64.0.10:8131"]
+```
+
+按顺序试，连接 2 秒不通就换下一台（`remote_connect_timeout`），用成功过的那台以后排在最前。配了 `servers` 后本机不加载模型，也不能在本机切换模型。接口很简单：`GET /health`，`POST /transcribe`（body 是 wav，返回 JSON）。**服务端不做鉴权**，只应绑在内网或 Tailscale 这类私有地址上。
+
 ### 识别历史
 
 每次识别落一行 JSONL 存下来，供日后批量纠错。默认位置：
