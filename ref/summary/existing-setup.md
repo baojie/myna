@@ -58,7 +58,7 @@ ydotool 的 socket：`/run/user/1000/.ydotool_socket`，由
 GNOME 自定义快捷键 `custom0` 已存在：
 
 - name: `Whisper Dictation`
-- command: `/home/baojie/.local/bin/whisper-dictate toggle`
+- command: `~/.local/bin/whisper-dictate toggle`
 - binding: **空字符串** ← 注意，实际按键没绑上
 
 也就是说脚本本身跑通了，但快捷键这一环当前是断的。myna 需要自己解决唤醒键，
