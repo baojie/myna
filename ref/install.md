@@ -145,3 +145,16 @@ curl --data-binary @test.wav -H 'Content-Type: audio/wav' http://<内网地址>:
    `myna paste-key` 换一个。
 5. 常开模式说了话没出字：`myna listen off` 后跑 `myna listen-debug`，它会打出
    语音检测的分数和切句过程。
+
+## 7. 遥测
+
+onnxruntime 的官方包在 Linux 上默认向微软（`mobile.events.data.microsoft.com`）上报
+遥测，约从 1.29 开始。我们截过 1.32.0 的上报内容：有固定的设备标识、系统版本、CPU 型号、
+Python 的完整路径（通常含用户名）和加载报错；没有音频，也没有识别文字。
+
+- myna v0.1.2 起在加载 onnxruntime 之前设 `ORT_DISABLE_TELEMETRY=1`，转写时没有任何外连。
+- v0.1.0 和 v0.1.1 没有关。请升级，或在 `~/.config/myna/env` 里加一行
+  `ORT_DISABLE_TELEMETRY=1` 后重启服务；`asr-server` 要加在它自己的服务单元里。
+- 之前留下的设备标识在 `~/.cache/Microsoft/DeveloperTools/.onnxruntime/`，临时目录里还有
+  一个 `.ses` 文件。没有别的程序在用 onnxruntime 时可以删掉。
+- 同一台机器上其他用 onnxruntime 的程序不受 myna 影响，要各自设这个变量。
