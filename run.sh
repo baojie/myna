@@ -12,8 +12,8 @@
 #   ./run.sh test            跑单元测试
 #   ./run.sh <其他>          原样透传给 myna
 #
-# 前台调试不需要先 pip install：脚本直接把本 checkout 的 src/ 加进 PYTHONPATH。
-# 但 install 之前要先装好 myna 命令，后台服务和快捷键直接调用它，不经过本脚本。
+# 不需要先装 myna 命令：脚本直接把本 checkout 的 src/ 加进 PYTHONPATH。
+# 识别依赖仍要装，见 ref/install.md。
 #
 set -euo pipefail
 

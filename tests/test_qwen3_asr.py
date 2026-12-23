@@ -191,3 +191,31 @@ def test_qwen3_asr_reports_incomplete_files(monkeypatch, tmp_path):
     monkeypatch.setitem(sys.modules, "onnxruntime", fake)
     with pytest.raises(RuntimeError, match="不完整"):
         Qwen3Asr(tmp_path)
+
+
+@pytest.mark.parametrize("actual,device,fell_back", [
+    (["CUDAExecutionProvider", "CPUExecutionProvider"], "cuda", False),
+    (["CPUExecutionProvider"], "cpu", True),   # 缺 cuDNN：装了 GPU 版，却静默回落
+])
+def test_device_reports_what_sessions_really_use(monkeypatch, tmp_path, actual, device, fell_back):
+    from types import SimpleNamespace
+
+    np = pytest.importorskip("numpy")
+    import myna.qwen3_asr as q3
+
+    fake = types.ModuleType("onnxruntime")
+    fake.SessionOptions = SimpleNamespace
+    fake.GraphOptimizationLevel = SimpleNamespace(ORT_ENABLE_ALL=1)
+    fake.InferenceSession = lambda *a, **k: SimpleNamespace(get_providers=lambda: actual)
+    fake.get_available_providers = lambda: ["CUDAExecutionProvider", "CPUExecutionProvider"]
+    monkeypatch.setitem(sys.modules, "onnxruntime", fake)
+    monkeypatch.setattr(q3, "_import_ok", lambda name: True)
+    monkeypatch.setattr(q3, "get_mel_filters", lambda: None)
+    monkeypatch.setattr(q3, "SimpleTokenizer", lambda p: None)
+    monkeypatch.setattr(q3, "VOCAB_SIZE", 2)
+    monkeypatch.setattr(q3, "HIDDEN_SIZE", 2)
+    for f in ("encoder.onnx", "decoder_init.onnx", "decoder_step.onnx"):
+        (tmp_path / f).touch()
+    np.zeros(4, dtype=np.float16).tofile(tmp_path / "embed_tokens.bin")
+    m = q3.Qwen3Asr(tmp_path)
+    assert (m.device, m.fell_back) == (device, fell_back)

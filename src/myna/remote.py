@@ -158,21 +158,28 @@ def _make_handler(transcriber, lock: threading.Lock):
     return Handler
 
 
+def self_test(transcriber) -> None:
+    """转写一秒合成音，走完整条推理链路。只看会不会报错，不看结果。"""
+    import math
+    import struct
+    import wave
+
+    pcm = b"".join(struct.pack("<h", int(3000 * math.sin(i * 0.17))) for i in range(16000))
+    with tempfile.NamedTemporaryFile(suffix=".wav") as f:
+        with wave.open(f, "wb") as w:
+            w.setnchannels(1)
+            w.setsampwidth(2)
+            w.setframerate(16000)
+            w.writeframes(pcm)
+        f.flush()
+        transcriber.transcribe(Path(f.name))
+
+
 def serve(cfg, host: str, port: int) -> int:
     from .asr import Transcriber
 
     logging.basicConfig(level=logging.INFO,
                         format="%(asctime)s %(levelname)s %(message)s")
-    # pip 装的 onnxruntime-gpu 靠 nvidia-* 轮子提供 CUDA/cuDNN；预加载后
-    # 不必再配 LD_LIBRARY_PATH。老版本没有这个函数，忽略即可。
-    try:
-        import onnxruntime as ort  # type: ignore
-
-        if hasattr(ort, "preload_dlls"):
-            ort.preload_dlls()
-    except Exception as e:
-        log.debug("onnxruntime 预加载跳过：%s", e)
-
     # 服务端永远本地加载，不能再转发出去
     cfg.asr.servers = []
     tr = Transcriber(cfg)
@@ -180,6 +187,17 @@ def serve(cfg, host: str, port: int) -> int:
     loaded = tr.load()
     log.info("模型已加载：%s / %s / %s（%.1fs）", loaded.name, loaded.device,
              loaded.compute_type, time.monotonic() - t)
+    if loaded.degraded:
+        log.warning("识别已降级到 %s，会明显变慢", loaded.device)
+    # 模型加载成功不代表能转写（依赖版本不对时，一转写才报错）。先试一段再开口，
+    # 这样 /health 能应答就说明确实可用
+    try:
+        t = time.monotonic()
+        self_test(tr)
+        log.info("试转写通过（%.1fs）", time.monotonic() - t)
+    except Exception:
+        log.exception("试转写失败，服务不启动。多半是依赖版本不对，见 ref/install.md")
+        return 1
     srv = ThreadingHTTPServer((host, port), _make_handler(tr, threading.Lock()))
     log.info("识别服务监听 http://%s:%d", host, port)
     try:

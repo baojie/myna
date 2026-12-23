@@ -43,13 +43,10 @@ pip install -e '.[qwen3-gpu]'    # NVIDIA GPU，二选一
 装完在同一个 venv 里执行 `myna doctor` 和 `myna install`，服务与快捷键会记住这个
 venv 里 `myna` 的绝对路径。
 
-`myna doctor` 把 `faster-whisper` 列为必需项。只用 `qwen3` 时它会报一项未通过，
-不影响使用。
-
 ### 版本坑
 
-- **tokenizers 要低于 1.0**。1.0 去掉了本项目用到的接口，症状是模型加载和
-  `/health` 都正常，一转写就报错 `object has no attribute 'encode'`。上面的依赖组
+- **tokenizers 要低于 1.0**。1.0 去掉了本项目用到的接口，症状是模型能加载，
+  一转写就报错 `object has no attribute 'encode'`。上面的依赖组
   已经限定版本，自己手动装时要留意。
 - **不要同时装 `onnxruntime` 和 `onnxruntime-gpu`**。两者共用同一个模块目录，
   互相覆盖后可能只剩 CPU 版。
@@ -63,20 +60,19 @@ venv 里 `myna` 的绝对路径。
 ## 3. GPU：最常见的问题是静默回落 CPU
 
 onnxruntime 找不到 `libcudnn.so.9` 或 CUDA 库时**不会报错**，只会改用 CPU，症状是
-识别变慢约十倍（RTF 0.067 → 0.64 以上）。`myna status` 的「设备」只说明装的是
-GPU 版，此时仍会显示 `cuda`，不能当依据。模型加载完后看显存：
+识别变慢约十倍（RTF 0.067 → 0.64 以上）。myna 会按模型实际用的
+设备来报，装完先确认：
 
 ```bash
-nvidia-smi       # 进程列表里应有 myna 的 python 进程，占几 G 显存
+myna status      # 「设备」应为 cuda，「已降级」应为 False
 ```
 
-`myna asr-server` 启动时会自动加载 pip 装的 CUDA/cuDNN 库，不用配路径。本机守护进程
-（`myna daemon`）目前不会，要在 `~/.config/myna/env` 里写明库的位置：
+用 `qwen3-gpu` 依赖组装的 CUDA/cuDNN 库会自动加载，不用配路径。库装在别处、
+自动加载找不到时，在 `~/.config/myna/env` 里写明位置：
 
 ```bash
 mkdir -p ~/.config/myna
-libs=$(find "$VIRTUAL_ENV"/lib/python3*/site-packages/nvidia -maxdepth 3 -name lib -type d | paste -sd:)
-echo "LD_LIBRARY_PATH=$libs" >> ~/.config/myna/env
+echo "LD_LIBRARY_PATH=/你的/cudnn/lib" >> ~/.config/myna/env
 systemctl --user restart myna
 ```
 
@@ -131,7 +127,8 @@ python3 -m venv ~/.local/share/myna-asr
 ~/.local/share/myna-asr/bin/myna asr-server --host <内网地址> --port 8131
 ```
 
-`GET /health` 正常只说明模型加载了。装完请真的转写一段再算验收：
+服务启动时会先试转一段合成音，通不过就报错退出，所以 `GET /health` 有应答说明
+推理链路可用。识别得对不对还要用真人录音验收：
 
 ```bash
 curl --data-binary @test.wav -H 'Content-Type: audio/wav' http://<内网地址>:8131/transcribe

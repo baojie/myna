@@ -1,6 +1,6 @@
 [project]
 name = "myna"
-version = "0.1.0"
+version = "0.1.1"
 description = "Linux 桌面语音输入法：快捷键唤醒，文字直接输入到当前焦点窗口"
 readme = "README.md"
 requires-python = ">=3.11"

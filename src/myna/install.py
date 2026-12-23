@@ -7,6 +7,7 @@ GNOME 自定义快捷键有一种难查的坏法：name 和 command 都对，bin
 from __future__ import annotations
 
 import os
+import shlex
 import shutil
 import subprocess
 import sys
@@ -113,7 +114,43 @@ def _myna_exe() -> str:
     exe = shutil.which("myna")
     if exe:
         return exe
-    return f"{sys.executable} -m myna"
+    if _importable_without_pythonpath():
+        return f"{sys.executable} -m myna"
+    return str(_write_wrapper())
+
+
+def _importable_without_pythonpath() -> bool:
+    """服务和快捷键的环境里没有 run.sh 设的 PYTHONPATH，要按那个环境来判断。"""
+    env = {k: v for k, v in os.environ.items() if k != "PYTHONPATH"}
+    try:
+        return subprocess.run([sys.executable, "-c", "import myna"], cwd="/", env=env,
+                              capture_output=True, timeout=30).returncode == 0
+    except Exception:
+        return False
+
+
+def wrapper_path() -> Path:
+    from .history import data_dir
+
+    return data_dir() / "bin" / "myna"
+
+
+def _write_wrapper() -> Path:
+    """没 pip install、直接从源码目录跑时，写一个自带 src 路径的启动脚本。
+
+    不能写 `python -m myna`：那要靠 run.sh 设的 PYTHONPATH，服务里没有，装完起不来。
+    """
+    src = Path(__file__).resolve().parent.parent
+    path = wrapper_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(
+        "#!/bin/sh\n"
+        "# 由 myna install 生成；源码目录搬走后请重跑一次 install\n"
+        f"PYTHONPATH={shlex.quote(str(src))}${{PYTHONPATH:+:$PYTHONPATH}}\n"
+        "export PYTHONPATH\n"
+        f'exec {shlex.quote(sys.executable)} -m myna "$@"\n', encoding="utf-8")
+    path.chmod(0o755)
+    return path
 
 
 def install_shortcut(binding: str = DEFAULT_BINDING, *, force: bool = False) -> str:
@@ -196,6 +233,7 @@ def remove_service() -> None:
     subprocess.run(["systemctl", "--user", "disable", "--now", "myna.service"],
                    check=False, timeout=30)
     UNIT_PATH.unlink(missing_ok=True)
+    wrapper_path().unlink(missing_ok=True)
     subprocess.run(["systemctl", "--user", "daemon-reload"], check=False, timeout=30)
 
 
@@ -317,6 +355,74 @@ def remove_launcher() -> bool:
     return existed
 
 
+def _model_cache_check() -> tuple[bool, str, str]:
+    """缓存位置跟程序实际用的一致（HF_HOME / 配置里的 cache_dir），不写死 ~/.cache。"""
+    from .models import cache_root
+
+    root = cache_root()
+    where = f" -> {os.readlink(root)}" if root.is_symlink() else ""
+    if root.exists():
+        return True, "模型缓存", f"{root}{where}"
+    return False, "模型缓存", "尚未下载模型，首次运行会自动下载"
+
+
+def _version(dist: str) -> str | None:
+    from importlib.metadata import distributions
+
+    # 服务会读 env 文件里的 PYTHONPATH，终端里跑 doctor 却没有它；不一并查，
+    # 装在单独目录的依赖就会被误报成没装
+    for d in distributions(name=dist, path=[*_env_file_pythonpath(), *sys.path]):
+        return d.version
+    return None
+
+
+def _env_file_pythonpath() -> list[str]:
+    try:
+        text = (CONFIG_PATH.parent / "env").read_text(encoding="utf-8")
+    except OSError:
+        return []
+    for line in text.splitlines():
+        key, _, value = line.strip().partition("=")
+        if key == "PYTHONPATH":
+            return [p for p in value.strip("'\"").split(":") if p]
+    return []
+
+
+def backend_checks(cfg) -> list[tuple[bool, str, str]]:
+    """识别后端的依赖。只查当前配置真正用得上的那一套，用不上的不算未通过。"""
+    from .models import is_qwen3
+
+    if cfg.asr.servers:
+        return [(True, "识别后端", f"远程（{len(cfg.asr.servers)} 台服务器），本机不需要识别依赖")]
+
+    if not is_qwen3(cfg.asr.model):
+        from .asr import cuda_available
+
+        ok = _version("faster-whisper") is not None
+        return [(ok, "faster-whisper", "已安装" if ok else "pip install faster-whisper"),
+                (True, "CUDA", f"可用，将用 {cfg.asr.model} / float16" if cuda_available()
+                 else f"不可用，将降级 {cfg.asr.fallback_model} / CPU（精度下降）")]
+
+    out = []
+    gpu_build = _version("onnxruntime-gpu")
+    ort_ver = gpu_build or _version("onnxruntime")
+    out.append((ort_ver is not None, "onnxruntime",
+                f"已安装 {ort_ver}" if ort_ver else "pip install onnxruntime（GPU 机器装 onnxruntime-gpu）"))
+    for dist in ("librosa", "huggingface_hub"):
+        v = _version(dist)
+        out.append((v is not None, dist, f"已安装 {v}" if v else f"pip install {dist}"))
+    v = _version("tokenizers")
+    if v is None:
+        out.append((False, "tokenizers", "pip install 'tokenizers<1'"))
+    elif v.split(".")[0] != "0":
+        out.append((False, "tokenizers", f"{v} 不兼容，会一转写就报错：pip install 'tokenizers<1'"))
+    else:
+        out.append((True, "tokenizers", f"已安装 {v}"))
+    out.append((True, "GPU", "装的是 GPU 版 onnxruntime，实际用没用上看 myna status 的「设备」"
+                if gpu_build else "未装 GPU 版 onnxruntime，qwen3 将在 CPU 上跑"))
+    return out
+
+
 def doctor() -> list[tuple[bool, str, str]]:
     """返回 (是否通过, 项目, 说明/修复建议)。"""
     out: list[tuple[bool, str, str]] = []
@@ -339,20 +445,10 @@ def doctor() -> list[tuple[bool, str, str]]:
                 str(sock) if sock.exists()
                 else "ydotoold 没在跑：systemctl --user enable --now ydotool"))
 
-    try:
-        import faster_whisper  # noqa: F401
-        out.append((True, "faster-whisper", "已安装"))
-    except Exception:
-        out.append((False, "faster-whisper", "pip install faster-whisper"))
-
-    from .asr import cuda_available
     from .config import load as load_config
 
     cfg = load_config()
-    gpu = cuda_available()
-    out.append((True, "CUDA",
-                f"可用，将用 {cfg.asr.model} / float16"
-                if gpu else f"不可用，将降级 {cfg.asr.fallback_model} / CPU（精度下降）"))
+    out += backend_checks(cfg)
 
     # 常开模式（myna listen talk）用的切句 VAD。缺了不影响按键模式，所以
     # 一律报通过，但要说清楚会退化成什么样——退化是静默的，最该被看见
@@ -373,9 +469,8 @@ def doctor() -> list[tuple[bool, str, str]]:
     except Exception:
         out.append((True, "opencc（可选）", "未安装，繁转简将跳过：pip install opencc-python-reimplemented"))
 
-    hf = Path.home() / ".cache" / "huggingface"
-    where = f" -> {os.readlink(hf)}" if hf.is_symlink() else ""
-    out.append((hf.exists(), "模型缓存", f"{hf}{where}" if hf.exists() else "尚未下载模型，首次运行会自动下载"))
+    if not cfg.asr.servers:  # 远程客户端不在本机放识别模型
+        out.append(_model_cache_check())
 
     out.append((True, "配置文件", str(CONFIG_PATH) if CONFIG_PATH.exists()
                 else f"{CONFIG_PATH}（不存在，使用默认值）"))

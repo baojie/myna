@@ -12,8 +12,11 @@ Qwen3 档位时才需要，缺了给出明确提示，不影响 faster-whisper �
 
 from __future__ import annotations
 
+import logging
 from pathlib import Path
 from typing import Optional
+
+log = logging.getLogger("myna")
 
 # ── 与仓库 onnx_inference.py 完全一致的常量 ──────────────────────────────
 SAMPLE_RATE = 16000
@@ -33,6 +36,29 @@ NEWLINE_ID = 198        # '\n'
 
 VOCAB_SIZE = 151936
 HIDDEN_SIZE = 1024
+
+
+def preload_cuda() -> None:
+    """加载 pip 装的 CUDA/cuDNN 库（onnxruntime-gpu[cuda,cudnn] 带的 nvidia-* 轮子）。
+
+    onnxruntime 自己不会去 site-packages 里找它们，不预加载就静默回落 CPU。
+    库由系统或 LD_LIBRARY_PATH 提供时这里找不到轮子，跳过即可，不影响原有路径。
+    """
+    try:
+        import contextlib
+        import io
+
+        import onnxruntime as ort  # type: ignore
+
+        if ("CUDAExecutionProvider" in ort.get_available_providers()
+                and hasattr(ort, "preload_dlls")):  # 老版本没有这个函数
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):  # 它用 print 报告找不到的库
+                ort.preload_dlls()
+            if out.getvalue().strip():
+                log.debug("CUDA 预加载：%s", out.getvalue().strip())
+    except Exception as e:
+        log.debug("CUDA 预加载跳过：%s", e)
 
 
 class SimpleTokenizer:
@@ -151,6 +177,7 @@ class Qwen3Asr:
         # 能上 CUDA 就上 CUDA（不支持的算子自动落回 CPU EP）；否则纯 CPU。
         # GPU 上 int8 量化的 decoder 也能跑，CTranslate2 之外的这套 ONNX 后端
         # 从此不再硬编码 CPU。实测数据见 README「实测」。
+        preload_cuda()  # 必须在建 session 之前
         available = ort.get_available_providers()
         self.providers = (["CUDAExecutionProvider", "CPUExecutionProvider"]
                           if "CUDAExecutionProvider" in available
@@ -214,7 +241,16 @@ class Qwen3Asr:
         ).reshape(VOCAB_SIZE, HIDDEN_SIZE)
 
         # 供上层（myna status / 日志）报告实际设备与计算类型
-        self.device = "cuda" if self.providers[0] == "CUDAExecutionProvider" else "cpu"
+        # 要问 session 实际用了什么，不能看 get_available_providers()：后者只说明装的是
+        # GPU 版。缺 cuDNN 时它照样列出 CUDA，而 session 已静默回落 CPU
+        sessions = [s for s in (self.encoder, self.encoder_conv, self.encoder_transformer,
+                                self.decoder_init, self.decoder_step) if s is not None]
+        on_gpu = all("CUDAExecutionProvider" in s.get_providers() for s in sessions)
+        self.device = "cuda" if on_gpu else "cpu"
+        self.fell_back = not on_gpu and self.providers[0] == "CUDAExecutionProvider"
+        if self.fell_back:
+            log.warning("装了 GPU 版 onnxruntime，但 CUDA 没用上，已回落 CPU。"
+                        "多半是缺 CUDA/cuDNN 库或版本不匹配，见 ref/install.md 第 3 节")
         self.compute_type = ("fp16" if self.embed_dtype == np.float16 else
                              ("int8" if (onnx_path / "decoder_init.int8.onnx").exists()
                               else "fp32"))

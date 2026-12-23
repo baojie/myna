@@ -91,3 +91,36 @@ def test_config_reads_servers(tmp_path):
     p = tmp_path / "c.toml"
     p.write_text('[asr]\nservers = ["http://a:1", "http://b:2"]\n', encoding="utf-8")
     assert config_mod.load(p).asr.servers == ["http://a:1", "http://b:2"]
+
+
+def test_server_refuses_to_start_when_self_test_fails(monkeypatch):
+    """模型能加载但一转写就报错时（如依赖版本不对），不能让 /health 报 ok。"""
+    from myna import asr as asr_mod
+    from myna import remote
+
+    class Broken(FakeTranscriber):
+        def __init__(self, cfg):
+            super().__init__()
+
+        def load(self):
+            return self.loaded
+
+        def transcribe(self, wav):
+            raise AttributeError("no attribute 'encode'")
+
+    monkeypatch.setattr(asr_mod, "Transcriber", Broken)
+    monkeypatch.setattr(remote, "ThreadingHTTPServer",
+                        lambda *a: pytest.fail("试转写没过，不该开口监听"))
+    assert remote.serve(config_mod.Config(), "127.0.0.1", 0) == 1
+
+
+def test_self_test_sends_valid_wav():
+    import io
+    import wave
+
+    from myna.remote import self_test
+
+    tr = FakeTranscriber()
+    self_test(tr)
+    with wave.open(io.BytesIO(tr.calls[0])) as w:
+        assert w.getframerate() == 16000 and w.getnframes() == 16000

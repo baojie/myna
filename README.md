@@ -27,8 +27,9 @@ pip install -e '.[qwen3]'   # 装 myna 命令和默认档位的依赖，建议�
 ./run.sh install   # 绑定快捷键 + 装并启动 systemd 用户服务 + 把图标放进 dock，之后开机自启
 ```
 
-`install` 之前要先装好 `myna` 命令：后台服务、快捷键和图标都直接调用它。
-只在前台调试时可以不装，`run.sh` 会把本 checkout 的 `src/` 加进 `PYTHONPATH`。
+`run.sh` 会把本 checkout 的 `src/` 加进 `PYTHONPATH`，所以 `myna` 命令不装也能跑，
+但识别依赖仍要装好。这样执行 `install` 时，服务和快捷键指向本 checkout，搬动目录后
+要重跑一次。
 
 常用：
 
